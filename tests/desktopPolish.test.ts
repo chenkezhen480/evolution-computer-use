@@ -5,7 +5,7 @@ import { writeFileSync } from 'node:fs';
 import { createDesktop } from '../src/desktop/desktop.ts';
 import {
   CAP_HEIGHT, CAP_WIDTH, fitWithin, formatOcr, geometryDecision, geometryVerdict, gridFontSize, gridLabels, OCR_MAX_LINES, OCR_UNAVAILABLE,
-  shotCaption, shotNotes, shotOptions, UNSTABLE_NOTE,
+  shotCaption, shotNotes, shotOptions, tightenCjk, UNSTABLE_NOTE,
 } from '../src/desktop/polish.ts';
 
 type Args = Record<string, unknown>;
@@ -90,6 +90,16 @@ test('formatOcr: nothing read says so, and the list is capped at 80 lines with t
   assert.equal(text.split('\n').length, 1 + OCR_MAX_LINES + 1);
   assert.ok(text.endsWith(`（还有 15 行没列）`));
   assert.equal(formatOcr(many, 3).split('\n').length, 1 + 3 + 1);
+});
+
+test('tightenCjk: the engine\'s gaps between CJK characters go; gaps next to Latin, digits and punctuation stay', () => {
+  assert.equal(tightenCjk('工 作 台'), '工作台');
+  assert.equal(tightenCjk('D S H 引 擎 · 淋 雨 家 的 工 作 台'), 'D S H 引擎 · 淋雨家的工作台');
+  assert.equal(tightenCjk('Harness 已 ， 扌 妾'), 'Harness 已，扌妾');
+  assert.equal(tightenCjk('CPU 55 ％ GPU 无 MEM 88 ％'), 'CPU 55 ％ GPU 无 MEM 88 ％'); // a gap next to a digit is not ours to judge
+  assert.equal(tightenCjk('New 会话 12 × 34'), 'New 会话 12 × 34');
+  assert.equal(tightenCjk('カタカナ 漢字'), 'カタカナ漢字');
+  assert.equal(formatOcr([{ text: '刷 新 对 话', cx: 2410, cy: 128 }]), '识别到的文字：\n刷新对话 (2410,128)');
 });
 
 test('shotCaption: says the original only when the picture was shrunk', () => {

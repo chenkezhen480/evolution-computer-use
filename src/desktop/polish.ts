@@ -82,6 +82,16 @@ export interface OcrLine { text: string; cx: number; cy: number }
 /** At most this many lines are told: a document's whole page is not a result, a window's labels are. */
 export const OCR_MAX_LINES = 80;
 
+/** CJK ideographs, kana, bopomofo and full-width forms: the engine puts a space between every two of them ("工 作 台"), which is noise for a label. */
+const CJK = '\\u3000-\\u303f\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\uff00-\\uffef';
+const CJK_GAP = new RegExp(`([${CJK}])\\s+(?=[${CJK}])`, 'gu');
+/** The gaps between two CJK characters removed ("工 作 台" → "工作台"); gaps next to Latin, digits or punctuation stay. */
+export function tightenCjk(text: string): string {
+  let now = text;
+  for (let again = ''; now !== again; now = now.replace(CJK_GAP, '$1')) again = now;
+  return now;
+}
+
 /**
  * The recognized lines sorted from the top down (then left to right), each with the center of its box in original
  * pixels, as the block appended to a result; `none` is said when nothing was recognized, so the agent knows the
@@ -90,7 +100,7 @@ export const OCR_MAX_LINES = 80;
 export function formatOcr(lines: readonly OcrLine[], max = OCR_MAX_LINES): string {
   const sorted = [...lines].filter(line => line.text.trim()).sort((a, b) => a.cy - b.cy || a.cx - b.cx);
   if (!sorted.length) return '识别到的文字：（没有认出文字）';
-  const shown = sorted.slice(0, max).map(line => `${line.text.trim()} (${Math.round(line.cx)},${Math.round(line.cy)})`);
+  const shown = sorted.slice(0, max).map(line => `${tightenCjk(line.text.trim())} (${Math.round(line.cx)},${Math.round(line.cy)})`);
   return `识别到的文字：\n${shown.join('\n')}${sorted.length > max ? `\n（还有 ${sorted.length - max} 行没列）` : ''}`;
 }
 
