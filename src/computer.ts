@@ -4,6 +4,8 @@ import { createBrowser, type Browser } from './browser/browser.ts';
 import { createProcedureLibrary } from './procedures/library.ts';
 import { createJsonlSink, type MessageSink } from './procedures/messages.ts';
 import { createRoutines } from './procedures/routines.ts';
+import { createRunLog } from './procedures/runlog.ts';
+import { createRunControl } from './procedures/gates.ts';
 import { computerTools } from './tools.ts';
 import type { ToolResult, ToolSpec } from './tool.ts';
 import { createDesktop, type Desktop } from './desktop/desktop.ts';
@@ -16,10 +18,12 @@ type Hands = Pick<DesktopDriver, 'call' | 'running' | 'stop'> & Partial<Pick<Des
 type Inbox = { status(): { waiting: string[] }; stop(): void };
 
 export interface ComputerUseOptions {
-  /** Holds `procedures/` (what the agent learned), `browser/` (its browser profile, with logins) and `messages.jsonl`. */
+  /** Holds `procedures/` (what the agent learned), `browser/` (its browser profile, with logins), `messages.jsonl` and `runs/` (what each replay of an operation did). */
   dataDir: string;
   /** Overrides for the two folders, e.g. one procedures folder shared by several agents, each with a browser of its own. */
   proceduresDir?: string; profileDir?: string;
+  /** Where each run of an operation is written down; default `<dataDir>/runs`, beside `procedures/`. */
+  runsDir?: string;
   /** Where procedures file the messages they read; `false` files nothing. Default: `<dataDir>/messages.jsonl`. */
   messages?: MessageSink | false;
   /** The name on the banner the user sees while the agent acts on their computer. */
@@ -55,6 +59,9 @@ export function createComputerUse(options: ComputerUseOptions) {
   const browser = options.browser ?? createBrowser({ profileDir: options.profileDir ?? join(options.dataDir, 'browser'), faults });
   const messages = options.messages === false ? undefined : options.messages ?? createJsonlSink(join(options.dataDir, 'messages.jsonl'));
   const routines = createRoutines({ library, browser });
+  // What each replay did is written beside what was learned; the runs paused at a gate are held until the agent answers.
+  const runs = createRunLog(options.runsDir ?? join(options.dataDir, 'runs'), { faults });
+  const control = createRunControl();
   const companion = () => options.name?.trim() || 'AI';
   /** Said with the agent's next result: the user stopped it between steps. */
   const notices: string[] = [];
@@ -112,7 +119,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     const current = revision();
     if (cached?.revision === current) return cached.tools;
     const list = computerTools({
-      browser, library, ...(messages ? { messages } : {}), routines: () => routines(), health: () => faults.list(),
+      browser, library, ...(messages ? { messages } : {}), runs, control, routines: () => routines(), health: () => faults.list(),
       ...(desktopUse ? { desktop: desktopUse.desktop } : {}), ...(desktopUse?.foreground ? { screen: desktopUse.foreground.screen } : {}),
       ...(desktopUse?.inbox ? { inbox: readMail } : {}),
     });

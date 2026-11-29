@@ -134,5 +134,10 @@ export function createProcedureLibrary(dir: string, deps: { faults?: Faults } = 
     clearFaults(): void { for (const key of faulted) deps.faults?.clear(key); faulted.clear(); cache = undefined; },
     note(path: string, ok: boolean, detail?: string): void { runs.set(path, { at: new Date().toISOString(), ok, ...(detail === undefined ? {} : { detail }) }); },
     lastRun: (path: string) => runs.get(path),
+    /** The version number of the file as it stands: one past the highest version it kept (what `save` answered for it). */
+    version: (path: string) => {
+      const stored = find(path);
+      return stored ? (keptNumbers(dirname(stored.file), stored.procedure.name, 'json')[0] ?? 0) + 1 : undefined;
+    },
   };
 }

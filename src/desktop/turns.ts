@@ -1,8 +1,8 @@
 import type { Image } from '../shared/image.ts';
 import type { Recording } from './recording.ts';
 
-/** What one desktop action hands back: short text, and the picture the agent acts on (`caption` when it is not a picture of now). */
-export interface DesktopResult { text: string; image?: Image }
+/** What one desktop action hands back: short text, and the picture the agent acts on (`caption` when it is not a picture of now). `delivery` says how the input went in (后台 / 前台) when the hands know. */
+export interface DesktopResult { text: string; image?: Image; delivery?: string }
 export interface DesktopAction { at: string; action: string; app?: string; ok: boolean }
 
 /** What the agent is told once the user has stopped it: in the step that was cut off, and in every later one. */

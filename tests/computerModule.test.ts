@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Faults } from '../src/shared/faults.ts';
@@ -141,4 +141,26 @@ test('a stop pressed between steps reaches the agent with its next result; relea
   computer.release();
   assert.equal(computer.halted(), false);
   assert.match((await computer.call('desktop', { action: 'open' })).text, /开着的窗口/);
+});
+
+test('in the plugin the gates are on and every run is written under <dataDir>/runs, beside procedures/', async t => {
+  const page = { open: async () => {}, brief: async () => '' } as unknown as Page;
+  const running = { ...browser(), run: <T>(work: (p: Page, signal: AbortSignal) => Promise<T>) => work(page, new AbortController().signal) };
+  const { dataDir, computer } = setup(t, { browser: running as never });
+  const plain = { name: '看看', category: 'web', description: '看看', params: {}, steps: [{ open: 'https://example.com/' }] };
+  const gated = { ...plain, name: '发私信', category: 'mail', steps: [{ open: 'https://mail.example.com/' }, { click: { role: 'button', name: '发送' }, outward: true }] };
+  await computer.call('procedure_save', { json: JSON.stringify(plain) });
+  await computer.call('procedure_save', { json: JSON.stringify(gated) });
+  assert.match((await computer.call('procedure_run', { path: 'web/看看' })).text, /^完成/);
+  const paused = (await computer.call('procedure_run', { path: 'mail/发私信' })).text;
+  assert.match(paused, /^\{"status":"awaiting_approval","runId":"(r-[0-9a-z]+-[0-9a-f]{6})","step":2,"index":1,"reason":"这一步会通过「https:\/\/mail\.example\.com\/」向外发出","scope":"once"\}/m);
+  const files = readdirSync(join(dataDir, 'runs'));
+  assert.equal(files.length, 2);
+  const events = (file: string) => readFileSync(join(dataDir, 'runs', file), 'utf8').trim().split('\n').map(row => (JSON.parse(row) as { event: string }).event);
+  assert.deepEqual(files.map(events).sort((a, b) => a.length - b.length), [['start', 'step', 'end'], ['start', 'step', 'awaiting_approval']]);
+  const runId = paused.match(/"runId":"([^"]+)"/)![1]!;
+  assert.ok(files.includes(`${runId}.jsonl`));
+  assert.match((await computer.call('procedure_run', { path: 'mail/发私信', approve: { runId, decision: 'deny' } })).text, /^\{"status":"denied"/);
+  assert.equal(readdirSync(join(dataDir, 'runs')).length, 2);
+  assert.deepEqual(events(`${runId}.jsonl`), ['start', 'step', 'awaiting_approval', 'denied', 'end']);
 });
