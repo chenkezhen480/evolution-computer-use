@@ -191,10 +191,18 @@ export function deliveryFallback(element: Element, tried: string[], why: string,
   return new RefError('DELIVERY_FALLBACK', `投递失败：#${element.n}（${element.role} "${element.name}"）${tried.join('、')}都没能送达（${why}）。${how}`);
 }
 
-/** The helper's own stale-snapshot error, which PowerShell wraps in its own words, told the same way as ours. */
+/** The helper's own error, which PowerShell wraps in its own words (`Exception calling "Resolve" with "3" argument(s): "…"`, or 使用“3”个参数调用…时发生异常:“…” inside 没做成：…): told the same way as ours, without the wrapper. */
 export function staleSnapshot(why: unknown, snapshot: string): RefError {
-  const detail = why instanceof Error ? why.message : String(why);
-  return new RefError('STALE_SNAPSHOT', `STALE_SNAPSHOT：快照 ${snapshot} 已经被挤掉了（只留最近 ${KEPT} 张），重新 snapshot 再用 ref。${detail ? `（${detail}）` : ''}`);
+  const detail = helperDetail(why);
+  return new RefError('STALE_SNAPSHOT', `STALE_SNAPSHOT：快照 ${snapshot} 已经被挤掉了（只留最近 ${KEPT} 张），重新 snapshot 再用 ref。${detail && !/^STALE_SNAPSHOT\b/.test(detail) ? `（${detail}）` : ''}`);
+}
+
+/** The helper's sentence alone: our own 没做成： prefix and PowerShell's exception wrapper dropped, whichever language it speaks. */
+export function helperDetail(why: unknown): string {
+  let text = (why instanceof Error ? why.message : String(why)).replace(/^没做成：/, '').trim();
+  const quoted = /[“"]([^“”"]*)[”"]\s*$/.exec(text);
+  if (quoted && /Exception calling|时发生异常/.test(text)) text = quoted[1];
+  return text.trim();
 }
 
 export interface RefOps {

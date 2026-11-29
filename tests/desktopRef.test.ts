@@ -7,8 +7,8 @@ import test from 'node:test';
 import { createDesktop } from '../src/desktop/desktop.ts';
 import { createScreen } from '../src/desktop/screen.ts';
 import {
-  anchorText, center, chooseSnapshot, coarse, DELIVERY_LINES, deliveryFallback, findAnchored, guard, MOVED_LINE, parseAnchor, parseRef, parseSnapshotId, readInvoke, readResolve,
-  refTag, refText, RefError, resolveElement, staleRefText, type Element, type Kept,
+  anchorText, center, chooseSnapshot, coarse, DELIVERY_LINES, deliveryFallback, findAnchored, guard, helperDetail, MOVED_LINE, parseAnchor, parseRef, parseSnapshotId, readInvoke, readResolve,
+  refTag, refText, RefError, resolveElement, staleRefText, staleSnapshot, type Element, type Kept,
 } from '../src/desktop/ref.ts';
 import { parseSnapshot, type SnapshotWindow } from '../src/desktop/snapshot.ts';
 
@@ -163,7 +163,7 @@ test('desktop click by ref: no snapshot of that window is STALE_SNAPSHOT (先 sn
   await assert.rejects(desk(s.driver).act({ action: 'click', ref: '#7', target: { title: '记事本' } }), refused('STALE_SNAPSHOT', 'STALE_SNAPSHOT：「无标题 - 记事本」还没有 snapshot 过，或快照已经被挤掉（只留最近 8 张）：先 desktop snapshot，再按 [#编号] 用 ref。'));
   assert.deepEqual(s.ops(), ['windows', 'snapshotRegistry'], 'nothing to resolve, nothing done');
   const stale = fake([WECHAT], { resolve: () => { throw new Error('Exception calling "Resolve" with "3" argument(s): "STALE_SNAPSHOT: s1 is not kept (only the last 8 snapshots are); snapshot again"'); } });
-  await assert.rejects(desk(stale.driver).act({ action: 'click', ref: '#7', snapshot: 's1' }), refused('STALE_SNAPSHOT', /^STALE_SNAPSHOT：快照 s1 已经被挤掉了（只留最近 8 张），重新 snapshot 再用 ref。（没做成：Exception calling "Resolve" with "3" argument\(s\): "STALE_SNAPSHOT: s1 is not kept/));
+  await assert.rejects(desk(stale.driver).act({ action: 'click', ref: '#7', snapshot: 's1' }), refused('STALE_SNAPSHOT', /^STALE_SNAPSHOT：快照 s1 已经被挤掉了（只留最近 8 张），重新 snapshot 再用 ref。$/));
   assert.deepEqual(stale.ops(), ['windows', 'resolve']);
   await assert.rejects(desk(fake([WECHAT]).driver).act({ action: 'click', ref: '#7', target: { title: '没有' } }), /找不到窗口：title="没有"/);
   await assert.rejects(desk(fake([WECHAT]).driver).act({ action: 'click', ref: 'seven' }), /ref 要写成 "#编号"/);
@@ -376,4 +376,15 @@ test('live: Notepad opened by the test: its 文件 menu is clicked by ref (UIA p
   const fresh = second.filter(entry => !beforeElements.some(old => old.n === entry.n && old.name === entry.name) && MENU.includes(entry.name));
   t.diagnostic(`Notepad 文件 → ref #${file.n} @${snapshot} → ${clicked.text.match(/投递：[^\n。]+/)?.[0]} in ${ms} ms; menu items now: ${[...new Set(fresh.map(entry => entry.name))].join('、') || '（none new）'}`);
   assert.ok(fresh.length > 0, `the menu opened: a menu item that was not there before is now listed (${fresh.length})`);
+});
+
+test('the helper\'s stale-snapshot error is told once, without PowerShell\'s wrapper around it', () => {
+  const english = '没做成：Exception calling "Resolve" with "3" argument(s): "STALE_SNAPSHOT: s1 is not kept (only the last 8 snapshots are); snapshot again"';
+  const chinese = '使用“3”个参数调用“Resolve”时发生异常:“STALE_SNAPSHOT: s1 is not kept (only the last 8 snapshots are); snapshot again”';
+  assert.equal(staleSnapshot(new Error(english), 's1').message, 'STALE_SNAPSHOT：快照 s1 已经被挤掉了（只留最近 8 张），重新 snapshot 再用 ref。');
+  assert.equal(staleSnapshot(new Error(chinese), 's1').message, staleSnapshot(new Error(english), 's1').message, 'either PowerShell language');
+  assert.equal(helperDetail('没做成：Exception calling "Snapshot" with "4" argument(s): "window 1 is gone"'), 'window 1 is gone');
+  assert.equal(helperDetail('没做成：window 1 is gone'), 'window 1 is gone');
+  assert.equal(staleSnapshot(new Error('没做成：window 1 is gone'), 's2').message, 'STALE_SNAPSHOT：快照 s2 已经被挤掉了（只留最近 8 张），重新 snapshot 再用 ref。（window 1 is gone）', 'another reason is kept as the detail');
+  assert.equal((staleSnapshot(new Error(english), 's1') as RefError).reason, 'STALE_SNAPSHOT');
 });

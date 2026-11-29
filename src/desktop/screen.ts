@@ -163,6 +163,14 @@ export function createScreen(deps: {
     const at = center(target.rect);
     return view ? { x: Math.round((target.origin.x + at.x - view.left) / view.scale), y: Math.round((target.origin.y + at.y - view.top) / view.scale) } : undefined;
   }
+  /** Typing or pressing "wherever the focus is" must not land in the harness's own chat box: the foreground window's title says whose it is. `insist` goes past it. */
+  async function notOwnWindow(input: DesktopInput): Promise<void> {
+    if (input.insist) return;
+    const listed = await eyes('windows');
+    const front = ((listed.windows as Listed[] | undefined) ?? []).find(window => window.hwnd === Number(listed.foreground ?? 0));
+    const title = String(front?.title ?? '');
+    if (/DeepSeek Harness|DSH 引擎/i.test(title)) throw new Error(`前台窗口是 DeepSeek Harness 自己的窗口（${title}），不往这里打字：要输入，先 desktop open 或用 x、y / ref 点到目标窗口；确认就是要在这里输，给 insist:true。`);
+  }
 
   const run: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = {
     record: input => watch.record(input),
@@ -202,6 +210,7 @@ export function createScreen(deps: {
       }
       const at = input.x !== undefined || input.y !== undefined ? onScreen(input.x, input.y) : undefined;
       if (at) await hands('rclick', { x: at.x, y: at.y, right: false, count: 1 });
+      else await notOwnWindow(input);
       await hands('rtype', { text: input.text });
       if (input.submit) await hands('rkey', { vk: VK.return, modifiers: [] });
       return after(input.submit ? '已输入并回车。' : '已输入。', at?.local);
@@ -213,6 +222,7 @@ export function createScreen(deps: {
         await hands('rkey', { ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
         return { ...await after(`${pressed(`按 ${input.key}`, input.hold)}${note}\n${refText(target, level, input)}。`, level === 'uia' ? undefined : mark(target)), delivery: coarse(level), ref: refTag(target) };
       }
+      await notOwnWindow(input);
       await hands('rkey', { ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
       return after(pressed(`按 ${input.key}`, input.hold));
     },
