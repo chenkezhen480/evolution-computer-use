@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { DesktopDriver } from './driver.ts';
 import { isRunning } from './processes.ts';
 import { createRecording } from './recording.ts';
+import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs, type SnapshotInput } from './snapshot.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { watching } from './watching.ts';
 
@@ -297,6 +298,15 @@ export function createDesktop(deps: {
       const part = await picture({ x: from.x, y: from.y, w: to.x - from.x, h: to.y - from.y });
       return { text: '放大的局部附在结果里；在它上面量的坐标不能直接点，回到整张截图上点。', image: { data: part.data, mediaType: 'image/png' } };
     },
+    snapshot: async input => {
+      // Read only: which window, then its elements. Without a target it is the window being worked on, else the one in front.
+      const listed = await list();
+      let target = input.target;
+      if (!target && window && listed.windows.some(entry => entry.hwnd === window?.hwnd)) target = { hwnd: window.hwnd };
+      const chosen = findSnapshotWindow(listed.windows, listed.foreground, target);
+      const data = parseSnapshot(await call('snapshot', { hwnd: chosen.hwnd, ...snapshotArgs(input) }));
+      return { text: formatSnapshot(data) };
+    },
   };
 
   const turns = createTurns<DesktopInput>({
@@ -309,7 +319,7 @@ export function createDesktop(deps: {
     reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; recording.clear(); turns.reset(); },
   };
 }
-export interface DesktopInput {
+export interface DesktopInput extends SnapshotInput {
   action: string; app?: string; x?: number; y?: number; x2?: number; y2?: number; text?: string; submit?: boolean; key?: string; direction?: string; double?: boolean; right?: boolean;
   /** For `click`, `drag` and `press`: seconds to keep the button or the key down (a long press, or walking in a game). */
   hold?: number;

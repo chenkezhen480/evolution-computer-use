@@ -21,6 +21,20 @@ using System.Windows.Automation;
 
 public class DeskWindow { public long hwnd { get; set; } public long owner { get; set; } public uint pid { get; set; } public string exe { get; set; } public string title { get; set; } public bool minimized { get; set; } public int width { get; set; } public int height { get; set; } }
 public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } }
+/** A rectangle in screen pixels, as UI Automation reports it. */
+public class TreeRect { public int x { get; set; } public int y { get; set; } public int w { get; set; } public int h { get; set; } }
+/** One element of a window's interface as the agent reads it in a snapshot: what it is, where, and what can be done with it. */
+public class TreeNode {
+  public int n { get; set; } public string role { get; set; } public string name { get; set; } public string value { get; set; } public TreeRect rect { get; set; } public string actions { get; set; }
+  public bool password { get; set; } public bool offscreen { get; set; } public bool enabled { get; set; } public int[] runtimeId { get; set; } public string automationId { get; set; }
+}
+/** A snapshot: `rect` is the client area in screen pixels and `frame` the whole window; `scanned` nodes were looked at, `found` qualified, `truncated` says any was left out by the budget, the node cap or the time. */
+public class TreeSnap {
+  public string snapshot { get; set; } public long hwnd { get; set; } public uint pid { get; set; } public string title { get; set; } public TreeRect rect { get; set; } public TreeRect frame { get; set; }
+  public int scanned { get; set; } public int found { get; set; } public bool truncated { get; set; } public TreeNode[] elements { get; set; }
+}
+/** What the registry keeps of a snapshot: which window and how many elements, never the content. */
+public class TreeKept { public string id { get; set; } public long hwnd { get; set; } public uint pid { get; set; } public string title { get; set; } public string createdAt { get; set; } public int elements { get; set; } }
 
 public static class Desk {
   [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
@@ -446,6 +460,230 @@ public static class Desk {
     return "opened";
   }
 }
+
+/**
+ * The interface elements of one window through UI Automation, read only: buttons, boxes and lines of text with their
+ * places on the screen, so the agent can name what to act on instead of guessing from pixels. The whole tree comes
+ * from one FindAll on a worker thread, so a window that answers slowly holds the helper no longer than the budget;
+ * Chromium builds its tree only once something asks, so an empty answer is asked again. Each snapshot is kept under
+ * an id with its elements' runtime ids, which is how a later step finds an element again.
+ */
+public static class Tree {
+  const int KEEP = 8;
+  [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+
+  class Found {
+    public AutomationElement element; public ControlType type; public string name; public TreeRect rect; public int[] runtimeId; public string automationId;
+    public bool offscreen, enabled, password, invoke, toggle, select, expand, edit; public string value;
+    public bool Interactive { get { return (enabled && (invoke || toggle || select || expand || edit)) || Listed(type); } }
+    public string Actions {
+      get {
+        var acts = new List<string>();
+        if (invoke) acts.Add("Invoke"); if (toggle) acts.Add("Toggle"); if (select) acts.Add("Select"); if (expand) acts.Add("Expand"); if (edit) acts.Add("Value");
+        return string.Join(",", acts.ToArray());
+      }
+    }
+  }
+
+  /** The walk, on its own MTA thread since UI Automation is best called from one; the caller takes the lists under `gate` when the budget runs out. */
+  class Walk {
+    public object gate = new object();
+    public ManualResetEventSlim done = new ManualResetEventSlim(false);
+    public List<Found> shown = new List<Found>(), hidden = new List<Found>(), text = new List<Found>();
+    public Stopwatch clock = Stopwatch.StartNew();
+    public int scanned; public bool walked, cut; public Exception error;
+    public IntPtr window; public int maxNodes, budget, timeoutMs;
+    public Walk(IntPtr window, int maxNodes, int budget, int timeoutMs) { this.window = window; this.maxNodes = maxNodes; this.budget = budget; this.timeoutMs = timeoutMs; }
+
+    public void Run() {
+      try {
+        using (Request().Activate()) {
+          var root = AutomationElement.FromHandle(window);
+          var all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+          if (all.Count == 0) { Thread.Sleep(300); all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+          if (all.Count == 0) {
+            Levelled(root);
+          } else {
+            for (int i = 0; i < all.Count; i++) {
+              if (i >= maxNodes) { cut = true; break; }
+              lock (gate) { scanned = i + 1; }
+              Add(Describe(all[i]));
+            }
+          }
+          lock (gate) { walked = true; }
+          // What an editable box holds is read last and only for what is listed: it is a call per box, and never a password's.
+          var listed = new List<Found>();
+          lock (gate) { listed.AddRange(shown); listed.AddRange(hidden); listed.AddRange(text); }
+          if (listed.Count > budget) listed.RemoveRange(budget, listed.Count - budget);
+          foreach (var found in listed) {
+            if (clock.ElapsedMilliseconds >= timeoutMs) break;
+            if (found.edit && !found.password) found.value = ReadValue(found.element, 60);
+          }
+        }
+      } catch (Exception e) { error = e; }
+      finally { done.Set(); }
+    }
+
+    void Add(Found found) { if (found == null) return; lock (gate) { (found.Interactive ? (found.offscreen ? hidden : shown) : text).Add(found); } }
+
+    /** Breadth-first through the control view, for a window that answers navigation but not Find. */
+    void Levelled(AutomationElement root) {
+      var walker = TreeWalker.ControlViewWalker;
+      var queue = new Queue<AutomationElement>(); queue.Enqueue(root);
+      while (queue.Count > 0) {
+        var element = queue.Dequeue();
+        var child = walker.GetFirstChild(element);
+        while (child != null) {
+          if (scanned >= maxNodes) { cut = true; return; }
+          lock (gate) { scanned++; }
+          Add(Describe(child));
+          queue.Enqueue(child);
+          child = walker.GetNextSibling(child);
+        }
+      }
+    }
+  }
+
+  class Entry { public TreeKept meta; public Dictionary<int, int[]> ids; }
+  static object gate = new object();
+  static int counter;
+  static Dictionary<string, Entry> kept = new Dictionary<string, Entry>();
+  static List<string> order = new List<string>();
+
+  /**
+   * The elements of window `hwnd`: up to `timeoutMs` of walking over `maxNodes` nodes, listing at most `budget` of them, what can be
+   * acted on first (on the screen, then off it), then lines of text. `rect` is the client area, the extent of a screenshot, in screen
+   * pixels; every element's rect is in screen pixels too.
+   */
+  public static TreeSnap Snapshot(long hwnd, int budget, int maxNodes, int timeoutMs) {
+    var window = new IntPtr(hwnd);
+    if (!IsWindow(window)) throw new Exception("window " + hwnd + " is gone");
+    if (budget < 1) budget = 1;
+    if (maxNodes < 1) maxNodes = 1;
+    if (timeoutMs < 1) timeoutMs = 1;
+    uint pid; GetWindowThreadProcessId(window, out pid);
+    var text = new StringBuilder(512); GetWindowText(window, text, 512);
+    RECT c, f; POINT at = new POINT();
+    GetClientRect(window, out c); ClientToScreen(window, ref at); GetWindowRect(window, out f);
+    var walk = new Walk(window, maxNodes, budget, timeoutMs);
+    var thread = new Thread(walk.Run) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.MTA);
+    thread.Start();
+    walk.done.Wait(Math.Max(0, timeoutMs - (int)walk.clock.ElapsedMilliseconds));
+    var listed = new List<Found>();
+    bool walked, cut;
+    lock (walk.gate) {
+      listed.AddRange(walk.shown); listed.AddRange(walk.hidden); listed.AddRange(walk.text);
+      walked = walk.walked; cut = walk.cut;
+    }
+    if (walk.done.IsSet && walk.error != null) throw new Exception("snapshot: " + walk.error.GetType().Name + ": " + walk.error.Message + " at " + Frame(walk.error));
+    var snap = new TreeSnap {
+      snapshot = "", hwnd = hwnd, pid = pid, title = text.ToString(),
+      rect = new TreeRect { x = at.X, y = at.Y, w = c.R, h = c.B }, frame = new TreeRect { x = f.L, y = f.T, w = f.R - f.L, h = f.B - f.T },
+      scanned = walk.scanned, found = listed.Count, truncated = !walked || cut || listed.Count > budget, elements = new TreeNode[0]
+    };
+    if (listed.Count > budget) listed.RemoveRange(budget, listed.Count - budget);
+    var nodes = new List<TreeNode>();
+    for (int i = 0; i < listed.Count; i++) {
+      var hit = listed[i];
+      nodes.Add(new TreeNode {
+        n = i + 1, role = hit.type.ProgrammaticName.Replace("ControlType.", ""), name = hit.name, value = hit.value, rect = hit.rect, actions = hit.Actions,
+        password = hit.password, offscreen = hit.offscreen, enabled = hit.enabled, runtimeId = hit.runtimeId, automationId = hit.automationId
+      });
+    }
+    snap.elements = nodes.ToArray();
+    lock (gate) { snap.snapshot = "s" + (++counter); }
+    Remember(snap);
+    return snap;
+  }
+
+  /** The snapshots still kept, oldest first: their ids and what they were of, without the content. */
+  public static TreeKept[] Registry() {
+    lock (gate) { var list = new List<TreeKept>(); foreach (var id in order) list.Add(kept[id].meta); return list.ToArray(); }
+  }
+
+  static void Remember(TreeSnap snap) {
+    lock (gate) {
+      var entry = new Entry { meta = new TreeKept { id = snap.snapshot, hwnd = snap.hwnd, pid = snap.pid, title = snap.title, createdAt = DateTime.UtcNow.ToString("o"), elements = snap.elements.Length }, ids = new Dictionary<int, int[]>() };
+      foreach (var node in snap.elements) if (node.runtimeId != null) entry.ids[node.n] = node.runtimeId;
+      kept[snap.snapshot] = entry; order.Add(snap.snapshot);
+      while (order.Count > KEEP) { kept.Remove(order[0]); order.RemoveAt(0); }
+    }
+  }
+
+  /** Everything an element is read by, fetched with the walk itself so that no second call per element is needed. */
+  static CacheRequest Request() {
+    var request = new CacheRequest();
+    request.TreeScope = TreeScope.Element;
+    foreach (var property in new AutomationProperty[] {
+      AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty, AutomationElement.IsEnabledProperty,
+      AutomationElement.IsOffscreenProperty, AutomationElement.IsPasswordProperty, AutomationElement.RuntimeIdProperty, AutomationElement.AutomationIdProperty,
+      AutomationElement.IsInvokePatternAvailableProperty, AutomationElement.IsTogglePatternAvailableProperty, AutomationElement.IsSelectionItemPatternAvailableProperty,
+      AutomationElement.IsExpandCollapsePatternAvailableProperty, AutomationElement.IsValuePatternAvailableProperty }) request.Add(property);
+    return request;
+  }
+
+  static bool Listed(ControlType type) {
+    if (type == null) return false;
+    return type == ControlType.Button || type == ControlType.Hyperlink || type == ControlType.MenuItem || type == ControlType.ListItem
+      || type == ControlType.CheckBox || type == ControlType.RadioButton || type == ControlType.ComboBox || type == ControlType.TabItem
+      || type == ControlType.Edit || type == ControlType.TreeItem || type == ControlType.DataItem || type == ControlType.Document
+      || type == ControlType.ToolBar || type == ControlType.Slider || type == ControlType.Spinner;
+  }
+  static bool Flag(AutomationElement element, AutomationProperty property) { object value = element.GetCachedPropertyValue(property, false); return value is bool && (bool)value; }
+  /** The id UI Automation hands an element for as long as it lives; it has no typed cached accessor, so it is fetched by its property. */
+  static int[] Runtime(AutomationElement element) {
+    try { var id = element.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty, false) as int[]; if (id != null) return id; } catch (Exception) { }
+    try { return element.GetRuntimeId(); } catch (Exception) { return null; }
+  }
+  static string Squash(string text) { return text == null ? "" : System.Text.RegularExpressions.Regex.Replace(text, @"\s+", " ").Trim(); }
+  /** Where in this class an exception was raised, by its first stack frame: which method, for the agent's and our own reading. */
+  static string Frame(Exception error) {
+    if (error == null || error.StackTrace == null) return "?";
+    foreach (var line in error.StackTrace.Split('\n')) {
+      var at = line.IndexOf(" in Tree+");
+      if (at < 0) at = line.IndexOf(" in Tree.");
+      if (at > 0) { var start = line.IndexOf("at ") + 3; return line.Substring(start, at - start).Trim(); }
+    }
+    return error.StackTrace.Split('\n')[0].Trim();
+  }
+  /** Name and value are clipped to one short line; the file is read as ASCII by Windows PowerShell, so no ellipsis here. */
+  static string Clip(string text, int max) { return text.Length <= max ? text : text.Substring(0, max - 3) + "..."; }
+
+  /** One element as it is listed, or nothing when it has no place on the screen or is neither anything to act on nor text. */
+  static Found Describe(AutomationElement element) {
+    try {
+      var place = element.Cached.BoundingRectangle;
+      if (place.IsEmpty || double.IsNaN(place.Left) || double.IsInfinity(place.Left) || place.Width <= 0 || place.Height <= 0) return null;
+      var found = new Found();
+      found.element = element; found.type = element.Cached.ControlType ?? ControlType.Custom; found.name = Clip(Squash(element.Cached.Name), 80);
+      found.rect = new TreeRect { x = (int)Math.Round(place.Left), y = (int)Math.Round(place.Top), w = (int)Math.Round(place.Width), h = (int)Math.Round(place.Height) };
+      found.offscreen = element.Cached.IsOffscreen; found.enabled = element.Cached.IsEnabled; found.password = element.Cached.IsPassword;
+      found.runtimeId = Runtime(element); found.automationId = element.Cached.AutomationId;
+      found.invoke = Flag(element, AutomationElement.IsInvokePatternAvailableProperty); found.toggle = Flag(element, AutomationElement.IsTogglePatternAvailableProperty);
+      found.select = Flag(element, AutomationElement.IsSelectionItemPatternAvailableProperty); found.expand = Flag(element, AutomationElement.IsExpandCollapsePatternAvailableProperty);
+      found.edit = Flag(element, AutomationElement.IsValuePatternAvailableProperty);
+      if (!found.Interactive && found.type != ControlType.Text) return null;
+      return found;
+    } catch (ElementNotAvailableException) { return null; } catch (InvalidOperationException) { return null; }
+  }
+
+  /** What an editable box holds; nothing when it cannot be read, which a box that went away or refuses cannot. */
+  static string ReadValue(AutomationElement element, int max) {
+    try {
+      var pattern = element.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+      if (pattern == null) return null;
+      return Clip(Squash(pattern.Current.Value), max);
+    } catch (Exception) { return null; }
+  }
+}
 '@
 
 [Desk]::Aware()
@@ -843,6 +1081,8 @@ function Run($op, $a) {
     'sheet' { return [Desk]::Sheet([string[]]@($a.files), [string[]]@($a.labels), [string]$a.file, [int]$a.columns, [int]$a.tile) }
     'notifications' { return Notifications }
     'flashes' { return Flashes }
+    'snapshot' { return [Tree]::Snapshot([long]$a.hwnd, [int]$a.budget, [int]$a.maxNodes, [int]$a.timeoutMs) }
+    'snapshotRegistry' { return @{ snapshots = @([Tree]::Registry()); kept = 8 } }
     default { throw "unknown op $op" }
   }
 }

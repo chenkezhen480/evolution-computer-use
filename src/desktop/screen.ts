@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { desktopKey, dragged, holdMs, IMAGE_EDGE, largest, NOTCHES, pressed, VK, windowsNamed, ZOOM_GROW, type DesktopInput, type Listed } from './desktop.ts';
 import type { DesktopDriver } from './driver.ts';
 import { createRecording } from './recording.ts';
+import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs } from './snapshot.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { watching } from './watching.ts';
 
@@ -157,6 +158,14 @@ export function createScreen(deps: {
       if (!(to.x > from.x && to.y > from.y)) throw new Error('zoom 要给左上角 x、y 和右下角 x2、y2（截图上的像素）');
       const part = await picture({ x: from.x, y: from.y, w: to.x - from.x, h: to.y - from.y });
       return { text: '放大的局部附在结果里；在它上面量的坐标不能直接点，回到整张截图上点。', image: { data: part.data, mediaType: 'image/png' } };
+    },
+    snapshot: async input => {
+      // Read only, through the administrator's helper so an administrator's window can be read too; positions in screen-shot pixels.
+      const listed = await eyes('windows');
+      const chosen = findSnapshotWindow(((listed.windows as Listed[] | undefined) ?? []), Number(listed.foreground ?? 0), input.target);
+      const data = parseSnapshot(await hands('snapshot', { hwnd: chosen.hwnd, ...snapshotArgs(input) }));
+      const text = formatSnapshot(data, { origin: { x: 0, y: 0, w: 0, h: 0 }, scale: view?.scale ?? 1 });
+      return { text: view ? text : `${text}\n（还没截过屏，位置按屏幕像素写；先 desktop shot，再按截图比例换算。）` };
     },
   };
   const turns = createTurns<DesktopInput>({ run, sign, recording, app: () => front, lingerMs: deps.lingerMs ?? SCREEN_LINGER_MS });
