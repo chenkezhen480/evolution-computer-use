@@ -223,6 +223,11 @@ test('an outward step is never retried, nor is one the user stopped', async () =
   if (taken.ok || isPaused(taken)) return;
   assert.equal(stopped.tries.length, 1, 'once the user has taken over, trying again is exactly what must not happen');
   assert.equal(taken.reason, 'USER_TOOK_OVER');
+  const undelivered = flaky(9, '没做成：投递失败：UIA、后台消息、前台输入都没能把点击送到 #12');
+  const fallen = await runProcedure(retryMe, {}, fakeDriver({ click: undelivered.click }).driver);
+  assert.equal(fallen.ok, false);
+  if (fallen.ok || isPaused(fallen)) return;
+  assert.equal(fallen.reason, 'DELIVERY_FALLBACK');
 });
 
 test('a failure carries its reason: nothing extracted, nothing found, a stale ref, a wait that ran out, or something else', async () => {

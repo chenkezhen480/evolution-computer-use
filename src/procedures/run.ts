@@ -126,6 +126,7 @@ function failureOf(error: unknown): { error: string; reason: Reason } {
   if (error instanceof StepError) return { error: error.message, reason: error.reason };
   const text = errorText(error);
   const reason: Reason = text.startsWith(STOPPED) ? 'USER_TOOK_OVER'
+    : text.includes('投递失败：') ? 'DELIVERY_FALLBACK'
     : /^页面上找不到 /.test(text) ? 'ELEMENT_NOT_FOUND'
     : text.includes('对应的元素已经不在页面上了') ? 'STALE_REF'
     : /^等了 /.test(text) || text.includes('超过十秒没有结束') ? 'TIMEOUT'
