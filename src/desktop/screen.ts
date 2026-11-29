@@ -5,6 +5,7 @@ import { desktopKey, dragged, holdMs, IMAGE_EDGE, largest, NOTCHES, pressed, VK,
 import type { DesktopDriver } from './driver.ts';
 import { createRecording } from './recording.ts';
 import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs } from './snapshot.ts';
+import { createTakeover } from './takeover.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { watching } from './watching.ts';
 
@@ -27,6 +28,8 @@ const SCREEN_LINGER_MS = 30_000;
 export function createScreen(deps: {
   hands: Pick<DesktopDriver, 'call'>; eyes: Pick<DesktopDriver, 'call'>;
   companion?(): string; signFault?(text: string | undefined): void;
+  /** Stops the whole computer use the way the user's stop does when the agent keeps acting after the user took over; without it the screen alone stops. */
+  stopped?(): void;
   settleMs?: number; appearMs?: number; secondMs?: number; lingerMs?: number;
 }) {
   const settleMs = deps.settleMs ?? SETTLE_MS, appearMs = deps.appearMs ?? APPEAR_MS;
@@ -168,7 +171,8 @@ export function createScreen(deps: {
       return { text: view ? text : `${text}\n（还没截过屏，位置按屏幕像素写；先 desktop shot，再按截图比例换算。）` };
     },
   };
-  const turns = createTurns<DesktopInput>({ run, sign, recording, app: () => front, lingerMs: deps.lingerMs ?? SCREEN_LINGER_MS });
+  const takeover = createTakeover({ call: hands, halt: deps.stopped ?? (() => { turns.halt(); }), sign: show => sign(show) });
+  const turns = createTurns<DesktopInput>({ run, sign, recording, app: () => front, lingerMs: deps.lingerMs ?? SCREEN_LINGER_MS, takeover });
   return {
     actions: turns.actions, act: turns.act, recent: turns.recent, halt: turns.halt, release: turns.release, halted: turns.halted,
     /** When foreground mode is turned off: what the agent saw and recorded goes with it. */

@@ -155,7 +155,7 @@ export function createComputerUse(options: ComputerUseOptions) {
       if (desktopUse) return undefined;
       if (!windows()) { faults.set('desktop', '桌面控制目前只支持 Windows'); return '桌面控制目前只支持 Windows'; }
       const driver = options.desktopDriver?.(events) ?? createDesktopDriver({ faults, events });
-      const desktop = createDesktop({ driver, companion, signFault });
+      const desktop = createDesktop({ driver, companion, signFault, stopped: halt });
       desktopUse = { driver, desktop, ...(options.inbox === false ? {} : { inbox: startInbox(options.inbox ?? {}) }) };
       faults.clear('desktop');
       changed(before);
@@ -175,7 +175,7 @@ export function createComputerUse(options: ComputerUseOptions) {
       try { await driver.start?.(); }
       catch (error) { driver.stop(); return errorText(error); }
       if (!desktopUse) { driver.stop(); return '桌面控制已经关掉了'; }
-      desktopUse.foreground = { driver, screen: createScreen({ hands: driver, eyes: desktopUse.driver, companion, signFault }) };
+      desktopUse.foreground = { driver, screen: createScreen({ hands: driver, eyes: desktopUse.driver, companion, signFault, stopped: halt }) };
       changed(before);
       return undefined;
     },

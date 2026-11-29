@@ -365,11 +365,12 @@ public static class Desk {
     // itself in front holds it; a key event with no key (code 0) makes this one that process without typing anything.
     keybd_event(0, 0, 0, UIntPtr.Zero);
     keybd_event(0, 0, 2, UIntPtr.Zero);
+    Takeover.Injected();
     try { SetForegroundWindow(to); } finally { if (joined) AttachThreadInput(me, thread, false); }
     return GetForegroundWindow() == to;
   }
 
-  static void Send(INPUT input) { SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT))); }
+  static void Send(INPUT input) { Takeover.Injected(); SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT))); }
   static void MouseAt(int x, int y) {
     int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
     var move = new INPUT { type = 0 };
@@ -682,6 +683,156 @@ public static class Tree {
       if (pattern == null) return null;
       return Clip(Squash(pattern.Current.Value), max);
     } catch (Exception) { return null; }
+  }
+}
+
+/** The watch for the user taking the computer back while the agent works (ops takeover, takeoverStatus, takeoverReset). */
+public static class Takeover {
+  /**
+   * A thread of its own holds two low-level hooks, which see every mouse and key event on the system before any window
+   * does. An event a program sent carries the injected flag; in foreground mode that is the agent's own SendInput, never
+   * the user, so those are only counted. What the user did since arming is counted, and arming starts the count over.
+   * Each event's cost inside the hook is timed and the last thousand kept, since a slow hook is dropped by the system.
+   * Without the hooks (the thread got no message pump, or Windows would not allow it) the system's last-input time is
+   * read instead; that time moves for the agent's own injected input too, so in that mode an input counts as the user's
+   * only when it came after arming and more than 300 ms after the agent's last injection (marked by Injected). Its kind
+   * is then guessed from whether the cursor moved since arming.
+   */
+  const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14, Kept = 1000;
+  const uint LLKHF_INJECTED = 0x10, LLMHF_INJECTED = 0x01;
+  public const int OwnGraceMs = 300;
+
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr hwnd; public uint message; public UIntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; }
+  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize, dwTime; }
+  delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+
+  [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr module, uint thread);
+  [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+  [DllImport("user32.dll")] static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
+  [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG msg);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr DispatchMessage(ref MSG msg);
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+  [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT point);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+
+  public class HookInfo { public bool installed { get; set; } public string mode { get; set; } public long events { get; set; } public long ignored { get; set; } public double avgMicros { get; set; } public double maxMicros { get; set; } }
+  public class ArmInfo { public bool armed { get; set; } public long since { get; set; } public long userInputCount { get; set; } public string lastKind { get; set; } public long lastUserInputAt { get; set; } public HookInfo hook { get; set; } }
+  public class StatusInfo { public bool armed { get; set; } public bool tookOver { get; set; } public long userInputCount { get; set; } public string lastKind { get; set; } public long msAgo { get; set; } }
+
+  static readonly object gate = new object();
+  static readonly ManualResetEvent ready = new ManualResetEvent(false);
+  static readonly long[] costs = new long[Kept];
+  static HookProc keyboardProc, mouseProc;
+  static IntPtr keyboard, mouse;
+  static bool installed, tried, armed, seen;
+  static int since, lastAt, ownAt, ownX, ownY, head, kept;
+  static long count, events, ignored;
+  static string lastKind;
+
+  static void Watch() {
+    keyboard = SetWindowsHookEx(WH_KEYBOARD_LL, keyboardProc, GetModuleHandle(null), 0);
+    mouse = SetWindowsHookEx(WH_MOUSE_LL, mouseProc, GetModuleHandle(null), 0);
+    lock (gate) { installed = keyboard != IntPtr.Zero && mouse != IntPtr.Zero; ready.Set(); }
+    if (!installed) return;
+    // The hooks are called from this thread while it fetches messages, so it pumps until the process ends.
+    MSG msg;
+    while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref msg); DispatchMessage(ref msg); }
+    if (keyboard != IntPtr.Zero) UnhookWindowsHookEx(keyboard);
+    if (mouse != IntPtr.Zero) UnhookWindowsHookEx(mouse);
+    lock (gate) { keyboard = IntPtr.Zero; mouse = IntPtr.Zero; installed = false; }
+  }
+
+  static void EnsureHook() {
+    lock (gate) { if (tried) return; tried = true; }
+    keyboardProc = OnKey; mouseProc = OnMouse;
+    var thread = new Thread(Watch) { IsBackground = true, Name = "takeover" };
+    thread.Start();
+    ready.WaitOne(5000);
+  }
+
+  static IntPtr OnKey(int code, IntPtr w, IntPtr l) {
+    if (code < 0) return CallNextHookEx(keyboard, code, w, l);
+    long start = Stopwatch.GetTimestamp();
+    lock (gate) {
+      events++;
+      // KBDLLHOOKSTRUCT.flags sits at offset 8; LLKHF_INJECTED means a program sent it, which here is the agent.
+      if (((uint)Marshal.ReadInt32(l, 8) & LLKHF_INJECTED) != 0) ignored++; else User("keyboard");
+      Cost(start);
+    }
+    return CallNextHookEx(keyboard, code, w, l);
+  }
+
+  static IntPtr OnMouse(int code, IntPtr w, IntPtr l) {
+    if (code < 0) return CallNextHookEx(mouse, code, w, l);
+    long start = Stopwatch.GetTimestamp();
+    lock (gate) {
+      events++;
+      // MSLLHOOKSTRUCT.flags sits at offset 12, after the point and the wheel data; LLMHF_INJECTED is the same story.
+      if (((uint)Marshal.ReadInt32(l, 12) & LLMHF_INJECTED) != 0) ignored++; else User("mouse");
+      Cost(start);
+    }
+    return CallNextHookEx(mouse, code, w, l);
+  }
+
+  static void User(string kind) {
+    lastAt = Environment.TickCount; seen = true; lastKind = kind;
+    if (armed) count++;
+  }
+
+  static void Cost(long start) {
+    costs[head] = Stopwatch.GetTimestamp() - start;
+    head = (head + 1) % Kept; if (kept < Kept) kept++;
+  }
+
+  static HookInfo Hooked() {
+    var hook = new HookInfo { installed = installed, mode = installed ? "hook" : "poll", events = events, ignored = ignored };
+    long sum = 0, top = 0;
+    for (int i = 0; i < kept; i++) { var cost = costs[i]; sum += cost; if (cost > top) top = cost; }
+    double micros = (double)Stopwatch.Frequency / 1000000.0;
+    if (kept > 0) { hook.avgMicros = Math.Round(sum / micros / kept, 2); hook.maxMicros = Math.Round(top / micros, 2); }
+    return hook;
+  }
+
+  /** Arms or disarms; arming starts the count of the user's input over, from now. */
+  public static ArmInfo Arm(bool on) {
+    EnsureHook();
+    lock (gate) {
+      armed = on; since = Environment.TickCount; count = 0;
+      POINT point; GetCursorPos(out point);
+      if (on) { ownX = point.X; ownY = point.Y; } else { seen = false; lastAt = 0; lastKind = null; }
+      return new ArmInfo { armed = armed, since = since, userInputCount = 0, lastKind = lastKind, lastUserInputAt = seen ? lastAt : 0, hook = Hooked() };
+    }
+  }
+
+  /** Disarms and forgets what was seen; the next arming starts clean. */
+  public static ArmInfo Reset() { return Arm(false); }
+
+  /** Whether the user touched mouse or keyboard since arming, and how long ago. */
+  public static StatusInfo Status() {
+    lock (gate) {
+      int now = Environment.TickCount;
+      var status = new StatusInfo { armed = armed, userInputCount = count, lastKind = lastKind, msAgo = -1 };
+      if (installed) {
+        if (armed && count > 0) { status.tookOver = true; status.msAgo = now - lastAt; }
+        return status;
+      }
+      // No hooks: the system's last input, which the agent's own injected input moves as well.
+      var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+      if (!armed || !GetLastInputInfo(ref info)) return status;
+      int last = (int)info.dwTime;
+      if (last - since <= 0 || (ownAt != 0 && last - ownAt <= OwnGraceMs)) return status;
+      status.tookOver = true; status.userInputCount = 1; status.msAgo = now - last;
+      POINT point; GetCursorPos(out point);
+      status.lastKind = point.X != ownX || point.Y != ownY ? "mouse" : "keyboard";
+      return status;
+    }
+  }
+
+  /** Called by every injection the agent makes, so the fallback can tell its own input from the user's. */
+  public static void Injected() {
+    lock (gate) { ownAt = Environment.TickCount; POINT point; GetCursorPos(out point); ownX = point.X; ownY = point.Y; }
   }
 }
 '@
@@ -1083,6 +1234,9 @@ function Run($op, $a) {
     'flashes' { return Flashes }
     'snapshot' { return [Tree]::Snapshot([long]$a.hwnd, [int]$a.budget, [int]$a.maxNodes, [int]$a.timeoutMs) }
     'snapshotRegistry' { return @{ snapshots = @([Tree]::Registry()); kept = 8 } }
+    'takeover' { return [Takeover]::Arm([bool]$a.arm) }
+    'takeoverStatus' { return [Takeover]::Status() }
+    'takeoverReset' { return [Takeover]::Reset() }
     default { throw "unknown op $op" }
   }
 }
