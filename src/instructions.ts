@@ -11,6 +11,7 @@ export const INSTRUCTIONS = `这是一套会自己进化的电脑操作工具：
 4. procedure_run 没跑通时会说第几步、为什么。还没有向外的动作时，现在就修：用 page_* 或 desktop 把这件事做完，再用原来的名字 procedure_save 成新版（旧版会留着，新版不行时自动退回）。有向外的动作（发送、发表）时，先看页面确认有没有发出去，不要直接重跑。
 5. 会向外发出东西的步骤标 outward:true；本来就可能是空的提取标 allowEmpty:true，否则空结果算没跑通（网站改版最常见的样子就是"什么都没有"）。
 6. 标了 onAlarm 的网页操作是例行操作，procedure_routines 一次全跑。
+7. 步骤可以加 retry（没跑通再试，向外的步骤不重试）、onError:"passInput"（没跑通就把这一步留给你手动做）或 onError:"errorBranch"+branch（跳到带 label 的那一步）、waitFor（做之前等文字、窗口标题或固定时间）、confirm:"原因"（人审门）。发到微信、QQ、钉钉、飞书、邮件、支付这类程序的向外步骤会停下来等人批准：把原因告诉用户，再用同一个 path 带 approve {runId, decision:"once"|"session"|"deny"} 调 procedure_run 继续；没跑通的结果最后一行「原因：」是失败原因。
 
 用户的电脑：
 - 每一步之后都有新截图，自己看做对了没有；没反应就换个办法，别重复同一下。

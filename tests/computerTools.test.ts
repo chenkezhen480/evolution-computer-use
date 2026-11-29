@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { computerTools, type ToolsDeps } from '../src/tools.ts';
 import { createProcedureLibrary } from '../src/procedures/library.ts';
+import { createRunControl } from '../src/procedures/gates.ts';
+import { createRunLog, MAX_RUN_FILES } from '../src/procedures/runlog.ts';
+import { Faults } from '../src/shared/faults.ts';
 import type { MessageRecord } from '../src/procedures/messages.ts';
 import type { ToolSpec } from '../src/tool.ts';
 import type { Page } from '../src/browser/page.ts';
@@ -166,4 +169,133 @@ test('inbox_read is there only with the inbox, and empties it', async t => {
   assert.equal(await s.run(s.tools(), 'inbox_read'), '外面有动静');
   assert.equal(await s.run(s.tools(), 'inbox_read'), '信箱里没有新的动静。');
   assert.match(await s.run(s.tools(), 'computer_use'), /inbox_read（信箱）/);
+});
+
+// ---- 人审门与运行记录 ----
+
+/** 写给邮件程序的向外一步：不写 confirm 也落在默认要批准的程序里。 */
+const gated = (name = '发私信') => ({ name, category: 'mail', description: '发出去', params: { text: { type: 'string', required: true } },
+  steps: [{ open: 'https://mail.example.com/' }, { type: { into: { role: 'textbox' }, text: '{{text}}' } }, { click: { role: 'button', name: '发送' }, outward: true }] });
+const GATE_REASON = '这一步会通过「https://mail.example.com/」向外发出';
+const SEND = 'click {"anchor":{"role":"button","name":"发送"}}';
+/** 结果里第二行是机器读的那一行（JSON）。 */
+const line = (text: string) => JSON.parse(text.split('\n')[1]!) as { runId: string; status: string };
+const logLines = (dir: string, runId: string) => readFileSync(join(dir, `${runId}.jsonl`), 'utf8').trim().split('\n').map(row => JSON.parse(row) as Record<string, unknown>);
+
+test('an outward step through a gated app stops the run until a person answers: once goes on, deny ends it, session opens this operation\'s gates', async t => {
+  const control = createRunControl();
+  const s = setup(t, { extra: { control } });
+  s.library.save(JSON.stringify(gated()));
+  const tools = s.tools();
+  const first = await s.run(tools, 'procedure_run', { path: 'mail/发私信', args: { text: '在吗' } });
+  assert.match(first, /^停在第 3 步（点 button 「发送」）前面，没有做：这一步会通过「https:\/\/mail\.example\.com\/」向外发出。要人批准才做这一步，批准前不会再动。\n/);
+  assert.deepEqual(JSON.parse(first.split('\n')[1]!), { status: 'awaiting_approval', runId: line(first).runId, step: 3, index: 2, reason: GATE_REASON, scope: 'once' });
+  assert.match(line(first).runId, /^r-[0-9a-z]+-[0-9a-f]{6}$/);
+  assert.match(first, new RegExp(`\\n把原因告诉用户，等回答：批准就再调 procedure_run，带同样的 path 和 approve \\{runId: "${line(first).runId}", decision: "once"\\}`));
+  assert.deepEqual(s.calls, ['open https://mail.example.com/'], 'nothing of the gated step has run');
+  assert.equal(s.library.lastRun('mail/发私信')?.detail, `第 3 步要人批准：${GATE_REASON}`);
+  assert.equal(control.size(), 1);
+  // once：还是同一次运行，从停下的那一步接着做
+  assert.equal(await s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId: line(first).runId, decision: 'once', reason: '看过了' } }), '完成。');
+  assert.deepEqual(s.calls, ['open https://mail.example.com/', SEND]);
+  assert.equal(control.size(), 0);
+  assert.equal((await s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId: line(first).runId, decision: 'once' } })).split('\n')[0], JSON.stringify({ status: 'missing', runId: line(first).runId, path: 'mail/发私信' }), 'an answer counts once');
+  // 一次批准只管那一次：下一次运行又停下来
+  const second = await s.run(tools, 'procedure_run', { path: 'mail/发私信', args: { text: '不发了' } });
+  assert.equal(JSON.parse(second.split('\n')[1]!).status, 'awaiting_approval');
+  const denied = await s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId: line(second).runId, decision: 'deny', reason: '不想发' } });
+  assert.equal(denied, `${JSON.stringify({ status: 'denied', runId: line(second).runId, path: 'mail/发私信', step: 3 })}\n人没有批准这一步，这次运行到此为止，没有做这一步和后面的步骤。`);
+  assert.equal(s.library.lastRun('mail/发私信')?.detail, '第 3 步人没有批准：不想发');
+  assert.equal(s.calls.filter(call => call === SEND).length, 1);
+  // session：这次会话里这个操作的批准都给了
+  const third = await s.run(tools, 'procedure_run', { path: 'mail/发私信', args: { text: '再来' } });
+  assert.equal(await s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId: line(third).runId, decision: 'session' } }), '完成。');
+  assert.equal(control.isSessionApproved('mail/发私信'), true);
+  assert.equal(await s.run(tools, 'procedure_run', { path: 'mail/发私信', args: { text: '第三次' } }), '完成。');
+  assert.equal(control.isSessionApproved('mail/另一个'), false, 'only this operation');
+  assert.equal(s.calls.filter(call => call === SEND).length, 3);
+  // 写错的回答
+  await assert.rejects(s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId: 'x', decision: 'maybe' } }), /approve 写 \{runId, decision: "once" \| "session" \| "deny", reason\? 可不写（最多 200 字）\}/);
+  await assert.rejects(s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId: 'x', decision: 'once' }, args: { text: 'a' } }), /带 approve 时不带 args/);
+  assert.match(await s.run(tools, 'procedure_run', { path: 'mail/没有', approve: { runId: 'x', decision: 'once' } }), /^\{"status":"missing","runId":"x","path":"mail\/没有"\}\n没有这个停在批准前的运行/);
+});
+
+test('an answer that comes too late finds the run expired, nothing done; an answer for another operation leaves it waiting', async t => {
+  let time = 0;
+  const control = createRunControl({ ttlMs: 1000, now: () => time });
+  const s = setup(t, { extra: { control } });
+  s.library.save(JSON.stringify(gated())); s.library.save(JSON.stringify(gated('另一个')));
+  const tools = s.tools();
+  const paused = line(await s.run(tools, 'procedure_run', { path: 'mail/发私信', args: { text: '在吗' } }));
+  await assert.rejects(s.run(tools, 'procedure_run', { path: 'mail/另一个', approve: { runId: paused.runId, decision: 'once' } }), /runId 是 mail\/发私信 那次运行的，不是 mail\/另一个 的$/);
+  assert.equal(control.size(), 1, 'still waiting');
+  time = 10 * 60 * 1000 + 1;
+  const late = await s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId: paused.runId, decision: 'once' } });
+  assert.equal(late, `${JSON.stringify({ status: 'expired', runId: paused.runId, path: 'mail/发私信' })}\n等回答等了十分钟，这次运行过期了，没有做任何事。要做得重新 procedure_run。`);
+  assert.equal(control.size(), 0);
+  assert.deepEqual(s.calls, ['open https://mail.example.com/']);
+});
+
+test('each run is written down as it goes, one file a run; a run answered after a pause keeps its file', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'computer-runs-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const s = setup(t, { extra: { control: createRunControl(), runs: createRunLog(dir, { now: () => Date.UTC(2026, 10, 13, 9) }) } });
+  s.library.save(JSON.stringify(gated()));
+  const tools = s.tools();
+  const { runId } = line(await s.run(tools, 'procedure_run', { path: 'mail/发私信', args: { text: '在吗' } }));
+  const base = { runId, procedure: 'mail/发私信', version: 1 };
+  let lines = logLines(dir, runId);
+  assert.deepEqual(lines.map(row => row.event), ['start', 'step', 'step', 'awaiting_approval'], 'a paused run has not ended');
+  assert.deepEqual({ ...lines[0], t: 0 }, { ...base, event: 'start', t: 0 });
+  assert.equal(lines[0]!.t, '2026-11-13T09:00:00.000Z');
+  assert.deepEqual({ ...lines[2], t: 0 }, { ...base, event: 'step', step: '在 textbox 输入', index: 1, t: 0 });
+  assert.deepEqual({ ...lines[3], t: 0 }, { ...base, event: 'awaiting_approval', step: '点 button 「发送」', index: 2, reason: GATE_REASON, t: 0 });
+  assert.deepEqual(readdirSync(dir), [`${runId}.jsonl`]);
+  assert.equal(await s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId, decision: 'deny', reason: '不想发' } }).then(text => text.split('\n')[0]), JSON.stringify({ status: 'denied', runId, path: 'mail/发私信', step: 3 }));
+  lines = logLines(dir, runId);
+  assert.deepEqual(lines.map(row => row.event), ['start', 'step', 'step', 'awaiting_approval', 'denied', 'end']);
+  assert.deepEqual({ ...lines[4], t: 0 }, { ...base, event: 'denied', step: '点 button 「发送」', index: 2, reason: '不想发', t: 0 });
+  assert.deepEqual({ ...lines[5], t: 0 }, { ...base, event: 'end', reason: 'denied', t: 0 });
+  assert.deepEqual(readdirSync(dir), [`${runId}.jsonl`], 'the answer goes into the same run\'s file');
+  // 批准以后接着做：也是同一个文件
+  const next = line(await s.run(tools, 'procedure_run', { path: 'mail/发私信', args: { text: '再来' } }));
+  assert.equal(await s.run(tools, 'procedure_run', { path: 'mail/发私信', approve: { runId: next.runId, decision: 'once' } }), '完成。');
+  assert.deepEqual(logLines(dir, next.runId).map(row => row.event), ['start', 'step', 'step', 'awaiting_approval', 'approved', 'step', 'end']);
+  assert.equal(logLines(dir, next.runId).at(-1)!.reason, 'ok');
+  assert.deepEqual(readdirSync(dir).length, 2);
+});
+
+test('a failing run writes down each retry, the reason and the end; a log that cannot be written is a fault, never a failed run', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'computer-runs-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const faults = new Faults();
+  const s = setup(t, { page: { click: async () => { throw new Error('页面上找不到 button 确定'); } }, extra: { runs: createRunLog(dir, { faults }) } });
+  s.library.save(JSON.stringify({ name: '再试', category: 'other', description: 'd', params: {}, steps: [{ open: 'https://e.com/' }, { click: { role: 'button', name: '确定' }, retry: { times: 2, waitMs: 0 } }] }));
+  assert.match(await s.run(s.tools(), 'procedure_run', { path: 'other/再试' }), /\n原因：ELEMENT_NOT_FOUND$/);
+  const [file] = readdirSync(dir);
+  assert.match(file!, /^r-[0-9a-z]+-[0-9a-f]{6}\.jsonl$/);
+  const lines = logLines(dir, file!.slice(0, -'.jsonl'.length));
+  assert.deepEqual(lines.map(row => [row.event, row.attempt ?? null, row.reason ?? null]), [['start', null, null], ['step', null, null], ['retry', 2, null], ['retry', 3, null], ['step_failed', 3, 'ELEMENT_NOT_FOUND'], ['end', null, 'failed']]);
+  assert.deepEqual([lines[2]!.step, lines[2]!.index, lines[2]!.procedure], ['点 button 「确定」', 1, 'other/再试']);
+  // 记录写不进去：算故障，不算没跑通
+  const blocked = join(dir, 'blocked'); writeFileSync(blocked, '');
+  const stuck = setup(t, { extra: { runs: createRunLog(join(blocked, 'runs'), { faults }) } });
+  stuck.library.save(JSON.stringify({ name: '看看', category: 'web', description: 'd', params: {}, steps: [{ open: 'https://e.com/' }] }));
+  assert.equal(await stuck.run(stuck.tools(), 'procedure_run', { path: 'web/看看' }), '完成。');
+  assert.equal(faults.list().length, 1);
+  assert.match(faults.list()[0]!, /^运行记录 r-[0-9a-z]+-[0-9a-f]{6}\.jsonl 没能写：/);
+});
+
+test('run logs are pruned to the newest 200', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'computer-runs-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = createRunLog(dir);
+  assert.equal(MAX_RUN_FILES, 200);
+  assert.equal(log.prune(), 0, 'nothing yet');
+  for (let i = 0; i < 205; i++) log.bind(`r-old${String(i).padStart(3, '0')}`, 'a/b').emit('start');
+  assert.equal(readdirSync(dir).length, 200);
+  log.bind('r-zzz', 'a/b').emit('start');
+  const names = readdirSync(dir);
+  assert.equal(names.length, 200);
+  assert.ok(names.includes('r-old006.jsonl') && !names.includes('r-old005.jsonl'), 'oldest go first');
+  assert.ok(names.includes('r-zzz.jsonl'));
+  assert.equal(log.prune(50), 150);
+  assert.equal(readdirSync(dir).length, 50);
 });

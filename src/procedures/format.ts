@@ -6,7 +6,19 @@ export interface Anchor { role?: string; name?: string; text?: string; css?: str
 export interface Condition { text?: string; anchor?: Anchor; url?: string }
 export interface ExtractSpec { list: Anchor; fields: Record<string, Anchor & { attr?: string }>; limit?: number }
 export type Target = { ref: number } | { anchor: Anchor };
-export type Step =
+/** A step tried again when it comes to nothing; an outward step is never retried, whatever this says. Both filled in when saved. */
+export interface Retry { times: number; waitMs: number }
+/** `stop` ends the run (the usual), `passInput` ends it with a handoff of this step, `errorBranch` jumps to the step labelled `branch`. */
+export type OnError = 'stop' | 'passInput' | 'errorBranch';
+/** What a step waits for before it runs: a page's text, a window's title, or simply a while. The numbers are filled in when saved. */
+export interface WaitFor { text?: string; title?: string; idleMs?: number; timeoutMs: number; pollMs: number }
+/** The execution keys (执行语义) every step may carry on top of its action; all optional, all checked when saved. */
+export interface ExecExtras {
+  retry?: Retry; onError?: OnError; branch?: string; label?: string; waitFor?: WaitFor;
+  /** Why this step needs a person's yes first (人审门); the run pauses before it until approved. */
+  confirm?: string;
+}
+type StepAction =
   | { open: string }
   | { click: Anchor; outward?: boolean }
   | { type: { into: Anchor; text: string }; outward?: boolean }
@@ -15,6 +27,7 @@ export type Step =
   | { check: Condition }
   | { extract: ExtractSpec; allowEmpty?: boolean }
   | { script: string; as?: string; outward?: boolean; allowEmpty?: boolean };
+export type Step = StepAction & ExecExtras;
 export interface Param { type: 'string' | 'number' | 'boolean'; required?: boolean; description?: string }
 /** How the rows of the last `extract` become message records; every value is a template over the row and the arguments. */
 export interface MessageMap {
@@ -27,7 +40,7 @@ export interface MessageMap {
 export interface Point { x: number; y: number }
 export type Direction = 'up' | 'down' | 'left' | 'right';
 /** Steps on the user's computer, the `desktop` actions written down: nothing to read there, only pictures. */
-export type DesktopStep =
+type DesktopAction =
   | { open: string }
   | { click: Point & { double?: boolean; right?: boolean; hold?: number }; outward?: boolean }
   | { drag: Point & { x2: number; y2: number; right?: boolean; hold?: number }; outward?: boolean }
@@ -35,6 +48,18 @@ export type DesktopStep =
   | { press: string; hold?: number; outward?: boolean }
   | { scroll: { direction: Direction } & Partial<Point> }
   | { wait: { seconds: number } };
+export type DesktopStep = DesktopAction & ExecExtras;
+/** The keys of a step that say how it runs rather than what it does. */
+export const EXEC_KEYS = ['retry', 'onError', 'branch', 'label', 'waitFor', 'confirm'] as const;
+/**
+ * What an outward step goes through without saying `confirm`, yet is gated: messages, mail and money. Matched anywhere in the
+ * target's name, lower case (an app's name, a page's address, a control's name), so a procedure that opens one of these is
+ * asked about every outward step in it. Change the list by editing it here; nothing else is needed.
+ */
+export const GATED_APPS: readonly string[] = ['微信', 'wechat', 'qq', '钉钉', 'dingtalk', '飞书', 'feishu', 'lark', '邮件', 'mail', 'outlook', '支付', 'pay', 'submit'];
+export const RETRY_TIMES = [2, 5] as const, RETRY_WAIT_MS = [0, 5000] as const, RETRY_DEFAULT: Readonly<Retry> = { times: 3, waitMs: 500 };
+export const WAIT_TIMEOUT_MS = [1000, 60000] as const, WAIT_POLL_MS = [50, 2000] as const, WAIT_IDLE_MS = [0, 60000] as const;
+export const WAIT_DEFAULT: Readonly<Pick<WaitFor, 'timeoutMs' | 'pollMs'>> = { timeoutMs: 10000, pollMs: 300 };
 interface Common { name: string; category: string; description: string; params: Record<string, Param> }
 export interface PageProcedure extends Common { where?: undefined; steps: Step[]; onAlarm?: boolean; summary?: string; messages?: MessageMap }
 /** `desktop` is replayed in background mode (one window), `screen` in foreground mode (the whole screen, real input). */
@@ -82,6 +107,56 @@ function text(value: unknown, path: string, max = MAX_TEXT, known?: ReadonlySet<
 }
 const optionalText = (value: unknown, path: string, known?: ReadonlySet<string>) => value === undefined ? undefined : text(value, path, MAX_TEXT, known);
 const flag = (value: unknown, path: string) => value === undefined ? undefined : typeof value === 'boolean' ? value : fail(path, '应该是 true 或 false');
+/** An integer kept within `[low, high]`; absent, the default. Anything but an integer is refused, never guessed. */
+function clampInt(value: unknown, path: string, range: readonly [number, number], fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value)) return fail(path, '应该是整数');
+  return Math.min(range[1], Math.max(range[0], value as number));
+}
+function retrySpec(value: unknown, path: string): Retry {
+  const input = record(value, path);
+  only(input, ['times', 'waitMs'], path);
+  return { times: clampInt(input.times, `${path}.times`, RETRY_TIMES, RETRY_DEFAULT.times), waitMs: clampInt(input.waitMs, `${path}.waitMs`, RETRY_WAIT_MS, RETRY_DEFAULT.waitMs) };
+}
+/** One of the three: the page showing some text, a window with such a title, or just a while. A page has no window title, a desktop window no readable text. */
+function waitForSpec(value: unknown, path: string, where: Procedure['where'], known: ReadonlySet<string>): WaitFor {
+  const input = record(value, path);
+  only(input, ['text', 'title', 'idleMs', 'timeoutMs', 'pollMs'], path);
+  const chosen = ['text', 'title', 'idleMs'].filter(key => input[key] !== undefined);
+  if (chosen.length !== 1) fail(path, 'text、title、idleMs 三选一');
+  if (input.text !== undefined && where !== undefined) fail(`${path}.text`, '桌面上读不到文字，用 title（窗口标题）或 idleMs');
+  if (input.title !== undefined && where === undefined) fail(`${path}.title`, '网页操作用 text（页面上的文字），不用 title');
+  const textValue = optionalText(input.text, `${path}.text`, known), title = optionalText(input.title, `${path}.title`, known);
+  const idleMs = input.idleMs === undefined ? undefined : clampInt(input.idleMs, `${path}.idleMs`, WAIT_IDLE_MS, 0);
+  return {
+    ...(textValue === undefined ? {} : { text: textValue }), ...(title === undefined ? {} : { title }), ...(idleMs === undefined ? {} : { idleMs }),
+    timeoutMs: clampInt(input.timeoutMs, `${path}.timeoutMs`, WAIT_TIMEOUT_MS, WAIT_DEFAULT.timeoutMs), pollMs: clampInt(input.pollMs, `${path}.pollMs`, WAIT_POLL_MS, WAIT_DEFAULT.pollMs),
+  };
+}
+/**
+ * The execution keys of a step, checked: `retry` only retries, `branch` only goes with `onError: "errorBranch"`, a `label` is
+ * unique in its operation. Only what was written is kept, so a saved operation reads as the agent wrote it.
+ */
+function execExtras(input: Record<string, unknown>, path: string, where: Procedure['where'], known: ReadonlySet<string>, labels: Set<string>): ExecExtras {
+  const out: ExecExtras = {};
+  if (input.retry !== undefined) out.retry = retrySpec(input.retry, `${path}.retry`);
+  const onError = input.onError === 'stop' || input.onError === 'passInput' || input.onError === 'errorBranch' ? input.onError
+    : input.onError === undefined ? undefined : fail(`${path}.onError`, '只能是 stop、passInput 或 errorBranch');
+  if (input.branch !== undefined && onError !== 'errorBranch') fail(`${path}.branch`, '只用在 onError:"errorBranch" 的步骤上');
+  if (onError === 'errorBranch') {
+    if (input.branch === undefined) fail(`${path}.branch`, 'onError:"errorBranch" 的步骤要有 branch：没跑通时跳到哪一步的标签');
+    out.branch = text(input.branch, `${path}.branch`, 40).trim();
+  }
+  if (onError !== undefined) out.onError = onError;
+  if (input.label !== undefined) {
+    const label = text(input.label, `${path}.label`, 40).trim();
+    if (labels.has(label)) fail(`${path}.label`, `标签「${label}」和前面的某一步重复了`);
+    labels.add(label); out.label = label;
+  }
+  if (input.waitFor !== undefined) out.waitFor = waitForSpec(input.waitFor, `${path}.waitFor`, where, known);
+  if (input.confirm !== undefined) out.confirm = text(input.confirm, `${path}.confirm`, 200).trim();
+  return out;
+}
 
 /** `bare` is for an extract field that names only an attribute: it reads the list item itself. */
 function anchor(value: unknown, path: string, known: ReadonlySet<string>, extra: readonly string[] = [], bare = false): Anchor {
@@ -119,13 +194,17 @@ function extract(value: unknown, path: string, known: ReadonlySet<string>): Extr
   if (input.limit !== undefined) { if (!Number.isSafeInteger(input.limit) || (input.limit as number) < 1 || (input.limit as number) > 20) fail(`${path}.limit`, '应该是 1 到 20 的整数'); out.limit = input.limit as number; }
   return out;
 }
-/** `taken` holds the names a `script` result may not reuse; a step that names a result adds it. */
-function step(value: unknown, path: string, known: ReadonlySet<string>, taken: Set<string>): Step {
+/** A page step: its action, then how it runs (`retry`, `onError`…), both checked. `labels` holds the labels of the steps before it. */
+function step(value: unknown, path: string, known: ReadonlySet<string>, taken: Set<string>, labels: Set<string>): Step {
   const input = record(value, path);
+  return { ...stepAction(input, path, known, taken), ...execExtras(input, path, undefined, known, labels) };
+}
+/** `taken` holds the names a `script` result may not reuse; a step that names a result adds it. */
+function stepAction(input: Record<string, unknown>, path: string, known: ReadonlySet<string>, taken: Set<string>): StepAction {
   const actions = ACTIONS.filter(action => action in input);
   if (actions.length !== 1) return fail(path, `每一步只能有一个动作（${ACTIONS.join('、')}）`);
   const action = actions[0]!;
-  for (const key of Object.keys(input)) if (key !== action && !EXTRAS[action].includes(key)) fail(path, `${action} 这一步不认识 ${key}`);
+  for (const key of Object.keys(input)) if (key !== action && !EXTRAS[action].includes(key) && !(EXEC_KEYS as readonly string[]).includes(key)) fail(path, `${action} 这一步不认识 ${key}`);
   const outward = flag(input.outward, `${path}.outward`), allowEmpty = flag(input.allowEmpty, `${path}.allowEmpty`);
   const extra = outward === undefined ? {} : { outward }, empty = allowEmpty === undefined ? {} : { allowEmpty };
   switch (action) {
@@ -174,13 +253,17 @@ function optionalPoint(input: Record<string, unknown>, path: string): Partial<Po
   if (input.x === undefined && input.y === undefined) return {};
   return { x: coordinate(input.x, `${path}.x`), y: coordinate(input.y, `${path}.y`) };
 }
-function desktopStep(value: unknown, path: string, known: ReadonlySet<string>): DesktopStep {
+/** A desktop step: its action, then how it runs, both checked; `labels` holds the labels of the steps before it. */
+function desktopStep(value: unknown, path: string, known: ReadonlySet<string>, labels: Set<string>, where: Computer): DesktopStep {
   const input = record(value, path);
+  return { ...desktopAction(input, path, known), ...execExtras(input, path, where, known, labels) };
+}
+function desktopAction(input: Record<string, unknown>, path: string, known: ReadonlySet<string>): DesktopAction {
   const actions = DESKTOP_ACTIONS.filter(action => action in input);
   if (actions.length !== 1) return fail(path, `每一步只能有一个动作（${DESKTOP_ACTIONS.join('、')}）`);
   const action = actions[0]!;
   const canGoOut = action === 'click' || action === 'drag' || action === 'type' || action === 'press';
-  for (const key of Object.keys(input)) if (key !== action && !(canGoOut && key === 'outward') && !(action === 'press' && key === 'hold')) fail(path, `${action} 这一步不认识 ${key}`);
+  for (const key of Object.keys(input)) if (key !== action && !(canGoOut && key === 'outward') && !(action === 'press' && key === 'hold') && !(EXEC_KEYS as readonly string[]).includes(key)) fail(path, `${action} 这一步不认识 ${key}`);
   const outward = flag(input.outward, `${path}.outward`), extra = outward === undefined ? {} : { outward };
   switch (action) {
     case 'open': return { open: text(input.open, `${path}.open`, 200, known) };
@@ -251,6 +334,14 @@ function messages(value: unknown, known: ReadonlySet<string>): MessageMap {
 
 export const procedurePath = (procedure: Pick<Procedure, 'category' | 'name'>) => `${procedure.category}/${procedure.name}`;
 
+/** A `branch` must name a step of the same operation, or the jump would have nowhere to go. */
+function checkBranches(steps: (Step | DesktopStep)[]): void {
+  const labels = new Set(steps.flatMap(step => step.label === undefined ? [] : [step.label]));
+  steps.forEach((step, index) => { if (step.branch !== undefined && !labels.has(step.branch)) fail(`steps[${index}].branch`, `没有标签为「${step.branch}」的步骤`); });
+}
+/** Where a jump to `label` lands, or nowhere when the step is gone. */
+export const labelIndex = (steps: (Step | DesktopStep)[], label: string) => steps.findIndex(step => step.label === label);
+
 /** A desktop step right after input that opens the window it needs: by hand there was time between them, in a replay none. */
 export const isOpenTooSoon = (steps: DesktopStep[], index: number) => index > 0 && 'open' in steps[index]! && !('wait' in steps[index - 1]!) && !('open' in steps[index - 1]!);
 /**
@@ -263,6 +354,11 @@ export function desktopAdvice(procedure: Procedure): string[] {
     ? [`第 ${index + 1} 步 open「${step.open}」紧跟在上一步后面，回放时中间不停；手动做时这个窗口是过一会儿才出来的，要的话在中间加 {"wait":{"seconds":1}}。`] : []);
   if (!procedure.steps.some(step => 'outward' in step && step.outward)) advice.push('没有一步标 outward：会把东西发出去的那一步（发送、发表）要标 "outward": true，没跑通时才知道可能已经发出去了。');
   return advice;
+}
+/** Said on a save too: a `retry` on an outward step is kept but never used, since an outward step is never retried. */
+export function retryAdvice(procedure: Procedure): string[] {
+  return procedure.steps.flatMap((step, index) => step.retry !== undefined && 'outward' in step && step.outward
+    ? [`第 ${index + 1} 步标了 retry，但它会向外发出：向外的步骤从不重试，retry 在这一步不起作用。`] : []);
 }
 export function entryName(value: unknown, path: string): string {
   if (typeof value !== 'string' || !ENTRY_NAME.test(value) || value === GUIDE_NAME) return fail(path, `只能用文字、数字、下划线和连字符，1 到 40 个字，不能是「${GUIDE_NAME}」`);
@@ -285,14 +381,20 @@ export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
   if (input.where === 'desktop' || input.where === 'screen') {
     // Nothing on the desktop can be read back, and nothing there may run unseen as a routine.
     for (const key of ['onAlarm', 'summary', 'messages']) if (input[key] !== undefined) fail(key, '桌面上的操作不能用');
-    const steps = (input.steps as unknown[]).map((item, index) => desktopStep(item, `steps[${index}]`, known));
+    const labels = new Set<string>(); // filled step by step, so a later label can be refused as a repeat
+    const steps = (input.steps as unknown[]).map((item, index) => desktopStep(item, `steps[${index}]`, known, labels, input.where as Computer));
+    checkBranches(steps);
     return { name, category: own, description: text(input.description, 'description'), params: declared, where: input.where, steps };
   }
   const taken = new Set([...known, 'count']);
-  const steps = (input.steps as unknown[]).map((item, index) => step(item, `steps[${index}]`, known, taken));
+  const labels = new Set<string>();
+  const steps = (input.steps as unknown[]).map((item, index) => step(item, `steps[${index}]`, known, taken, labels));
   const onAlarm = flag(input.onAlarm, 'onAlarm');
   if (onAlarm && Object.values(declared).some(param => param.required)) fail('onAlarm', '例行自动跑的操作不能有必填参数');
   if (onAlarm && steps.some(item => 'outward' in item && item.outward)) fail('onAlarm', '例行自动跑的操作不能有向外发出的步骤');
+  // A routine runs with nobody to ask: a step that waits for a person's yes would never get one.
+  if (onAlarm && steps.some(item => item.confirm !== undefined)) fail('onAlarm', '例行自动跑的操作不能有要人批准（confirm）的步骤');
+  checkBranches(steps);
   const fields = new Set([...known, ...steps.flatMap(item => 'extract' in item ? Object.keys(item.extract.fields) : [])]);
   const values = new Set([...known, 'count', ...steps.flatMap(item => 'script' in item && item.as ? [item.as] : [])]);
   if (input.messages !== undefined && !steps.some(item => 'extract' in item)) fail('messages', '只有带 extract 的工具才能声明消息');

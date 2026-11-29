@@ -2,7 +2,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseProcedure } from '../src/procedures/format.ts';
-import { checkArgs, failureText, fallbackText, resultText, runProcedure, runVersions, summaryLine, type Driver } from '../src/procedures/run.ts';
+import { checkArgs, failureText, fallbackText, gateReason, isHandoff, isPaused, pausedText, resultText, runProcedure, runVersions, summaryLine, type Driver } from '../src/procedures/run.ts';
+import type { RunEventName } from '../src/procedures/runlog.ts';
+import type { DesktopInput } from '../src/desktop/desktop.ts';
+import { STOPPED } from '../src/desktop/turns.ts';
 
 function fakeDriver(overrides: Partial<Driver> = {}) {
   const calls: string[] = [];
@@ -169,4 +172,173 @@ test('when every version fails, the newest one is what she is told', async () =>
   assert.equal(outcome.result.ok, false);
   assert.equal(outcome.fallback, undefined);
   assert.match(failureText('bili_read', outcome.result as never), /第 2 步（提取 选择器 \.item）一条都没有提取到/);
+});
+
+// ---- 执行语义：retry、onError、waitFor、confirm（人审门）、失败原因 ----
+/** A clock that does not wait: sleeping only moves its hands. */
+function fakeClock() {
+  let time = 1_000_000;
+  const slept: number[] = [];
+  return { slept, clock: { now: () => time, sleep: async (ms: number) => { slept.push(ms); time += ms; } } };
+}
+/** A click that fails a number of times, then works; it counts its tries. */
+function flaky(fails: number, message = '页面上找不到 button') {
+  let left = fails;
+  const tries: string[] = [];
+  return { tries, click: async (target: object) => { tries.push(JSON.stringify(target)); if (left-- > 0) throw new Error(message); } };
+}
+const noted = (events: string[]) => (event: RunEventName, detail?: { attempt?: number }) => { events.push(detail?.attempt === undefined ? event : `${event} ${detail.attempt}`); };
+const one = (step: object, patch: object = {}) => parseProcedure({ name: 'one', description: '一步', params: {}, steps: [step], ...patch });
+const retryMe = parseProcedure({ name: 'retry_me', description: '再试几次', params: {}, steps: [{ open: 'https://e.com/' }, { click: { role: 'button', name: '确定' }, retry: { times: 2, waitMs: 50 } }, { press: 'Enter' }] });
+
+test('a step with retry is tried again after its wait; when even that fails, the reason is named', async () => {
+  const { clock, slept } = fakeClock(), click = flaky(2), events: string[] = [];
+  const result = await runProcedure(retryMe, {}, fakeDriver({ click: click.click }).driver, undefined, { clock, log: noted(events) });
+  assert.equal(result.ok, true);
+  assert.equal(click.tries.length, 3);
+  assert.deepEqual(slept, [50, 50]);
+  assert.deepEqual(events, ['step', 'retry 2', 'retry 3', 'step 3', 'step']);
+  const later = flaky(9), failing: string[] = [];
+  const outcome = await runProcedure(retryMe, {}, fakeDriver({ click: later.click }).driver, undefined, { clock, log: noted(failing) });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok || isPaused(outcome)) return;
+  assert.equal(later.tries.length, 3, 'one try plus its two retries, no more');
+  assert.equal(outcome.step, 2); assert.equal(outcome.reason, 'ELEMENT_NOT_FOUND');
+  assert.deepEqual(failing, ['step', 'retry 2', 'retry 3', 'step_failed 3']);
+  assert.match(failureText('retry_me', outcome), /\n原因：ELEMENT_NOT_FOUND$/);
+});
+
+test('an outward step is never retried, nor is one the user stopped', async () => {
+  const outward = parseProcedure({ ...send, name: 'out_retry', steps: [...send.steps.slice(0, 3), { click: { role: 'button', name: '发送' }, outward: true, retry: { times: 5 } }] });
+  const click = flaky(9, '没做成：点不下去');
+  const result = await runProcedure(outward, { uid: '42', text: '在吗' }, fakeDriver({ click: click.click }).driver);
+  assert.equal(result.ok, false);
+  if (result.ok || isPaused(result)) return;
+  assert.equal(click.tries.length, 1);
+  assert.equal(result.outwardDone, true);
+  assert.equal(result.reason, 'ERROR');
+  const stopped = flaky(9, STOPPED);
+  const taken = await runProcedure(retryMe, {}, fakeDriver({ click: stopped.click }).driver);
+  assert.equal(taken.ok, false);
+  if (taken.ok || isPaused(taken)) return;
+  assert.equal(stopped.tries.length, 1, 'once the user has taken over, trying again is exactly what must not happen');
+  assert.equal(taken.reason, 'USER_TOOK_OVER');
+});
+
+test('a failure carries its reason: nothing extracted, nothing found, a stale ref, a wait that ran out, or something else', async () => {
+  const reason = async (step: object, overrides: Partial<Driver>) => {
+    const result = await runProcedure(one(step), {}, fakeDriver(overrides).driver);
+    assert.equal(result.ok, false);
+    return result.ok || isPaused(result) ? undefined : result.reason;
+  };
+  assert.equal(await reason({ extract: { list: { css: '.item' }, fields: { text: { css: '.text' } } } }, { extract: async () => [] }), 'EMPTY_RESULT');
+  assert.equal(await reason({ script: 'return 1', as: 'n' }, { evaluate: async () => '' }), 'EMPTY_RESULT');
+  assert.equal(await reason({ click: { role: 'button' } }, { click: async () => { throw new Error('编号 12 对应的元素已经不在页面上了，先 page_read 再用新编号'); } }), 'STALE_REF');
+  assert.equal(await reason({ wait: { text: '来了' } }, { wait: async () => { throw new Error('等了 10 秒没等到 文字「来了」'); } }), 'TIMEOUT');
+  assert.equal(await reason({ press: 'Enter' }, { press: async () => { throw new Error('页面脚本超过十秒没有结束'); } }), 'TIMEOUT');
+  assert.equal(await reason({ press: 'Enter' }, { press: async () => { throw new Error('别的毛病'); } }), 'ERROR');
+});
+
+test('a step that hands itself off ends the run with what the agent needs to do it by hand, and no older version is tried', async () => {
+  const procedure = parseProcedure({ name: 'hand_me', description: '留给 agent', params: { uid: { type: 'string', required: true } }, steps: [
+    { open: 'https://e.com/u/{{uid}}' },
+    { type: { into: { role: 'textbox' }, text: 'hi {{uid}}' }, onError: 'passInput', label: '写' },
+    { press: 'Enter' },
+  ] });
+  const events: string[] = [];
+  const driver = fakeDriver({ type: async () => { throw new Error('页面上找不到 textbox'); } }).driver;
+  const result = await runProcedure(procedure, { uid: '7' }, driver, undefined, { log: noted(events) });
+  assert.equal(isHandoff(result), true);
+  if (!isHandoff(result)) return;
+  assert.equal(result.step, 2); assert.equal(result.label, '写'); assert.equal(result.reason, 'ELEMENT_NOT_FOUND'); assert.equal(result.outwardDone, false);
+  assert.deepEqual(result.input, { uid: '7' });
+  assert.deepEqual(events, ['step', 'step_failed', 'handoff']);
+  assert.match(failureText('hand_me', result), /第 2 步（在 textbox 输入）页面上找不到 textbox。这一步留给你做：在 textbox 输入，参数 \{"uid":"7"\}。[\s\S]*\n原因：ELEMENT_NOT_FOUND$/);
+  const outcome = await runVersions(procedure, [{ procedure: one({ open: 'https://old.example.com/' }), version: 1 }], { uid: '7' }, driver);
+  assert.equal(isHandoff(outcome.result), true);
+  assert.equal(outcome.fallback, undefined);
+  assert.equal(outcome.ran, procedure);
+  assert.match(summaryLine(procedure, outcome.result), /^未分类\/hand_me 没跑通（第 2 步：页面上找不到 textbox）$/);
+});
+
+test('an errorBranch jumps to its label once a run; a second time it stops instead of going round', async () => {
+  const procedure = parseProcedure({ name: 'branch_me', description: '跳到登录', params: {}, steps: [
+    { open: 'https://e.com/' },
+    { click: { role: 'button', name: '回复' }, onError: 'errorBranch', branch: '登录' },
+    { extract: { list: { css: '.item' }, fields: { text: { css: '.text' } } } },
+    { click: { role: 'button', name: '登录' }, label: '登录' },
+  ] });
+  const click = flaky(1, '页面上找不到 button 回复'), events: string[] = [];
+  const result = await runProcedure(procedure, {}, fakeDriver({ click: click.click }).driver, undefined, { log: noted(events) });
+  assert.equal(result.ok, true, 'the run goes on from the labelled step to the end');
+  assert.deepEqual(click.tries, ['{"anchor":{"role":"button","name":"回复"}}', '{"anchor":{"role":"button","name":"登录"}}']);
+  assert.deepEqual(events, ['step', 'step_failed', 'branch', 'step']);
+  const loop = one({ click: { role: 'button', name: '再试' }, onError: 'errorBranch', branch: 'again', label: 'again' });
+  const round = flaky(9), gone: string[] = [];
+  const outcome = await runProcedure(loop, {}, fakeDriver({ click: round.click }).driver, undefined, { log: noted(gone) });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok || isPaused(outcome)) return;
+  assert.equal(round.tries.length, 2, 'the branch is taken once, then the same failure stops the run');
+  assert.match(outcome.error, /（分支「again」这次运行已经走过一次，不再跳，防止死循环）$/);
+  assert.equal(outcome.reason, 'ELEMENT_NOT_FOUND');
+  assert.deepEqual(gone, ['step_failed', 'branch', 'step_failed']);
+});
+
+test('waitFor holds a step until the page shows the text, a window has the title, or a while has passed', async () => {
+  const procedure = parseProcedure({ name: 'wait_me', description: '等一等', params: {}, steps: [{ open: 'https://e.com/' }, { click: { role: 'button', name: '确定' }, waitFor: { text: '加载完', timeoutMs: 4000, pollMs: 100 } }] });
+  const waits: [unknown, number][] = [];
+  assert.equal((await runProcedure(procedure, {}, fakeDriver({ wait: async (condition, ms) => { waits.push([condition, ms]); } }).driver)).ok, true);
+  assert.deepEqual(waits, [[{ text: '加载完' }, 4000]]);
+  const clicks: string[] = [];
+  const late = await runProcedure(procedure, {}, fakeDriver({ wait: async () => { throw new Error('等了 4 秒没等到'); }, click: async target => { clicks.push(JSON.stringify(target)); } }).driver);
+  assert.equal(late.ok, false);
+  if (late.ok || isPaused(late)) return;
+  assert.equal(late.step, 2); assert.equal(late.reason, 'TIMEOUT'); assert.deepEqual(clicks, []);
+  assert.match(late.error, /^等了 4 秒，页面上还是没有文字「加载完」$/);
+  // A window title, asked of the hands (they list the windows when asked to open nothing), polled every pollMs.
+  const windows = parseProcedure({ name: 'win_me', description: '等窗口', where: 'desktop', params: {}, steps: [{ open: '微信' }, { click: { x: 1, y: 2 }, waitFor: { title: '微信', timeoutMs: 2000, pollMs: 100 } }, { press: 'Enter', waitFor: { idleMs: 1500 } }] });
+  const { clock, slept } = fakeClock(), acted: DesktopInput[] = [];
+  const hands = { act: async (input: DesktopInput) => { acted.push(input); return { text: input.action === 'open' && input.app === undefined ? (acted.length >= 3 ? '开着的窗口：微信、记事本。' : '开着的窗口：记事本。') : '已按 Enter。' }; } };
+  const seen = await runProcedure(windows, {}, hands, undefined, { clock });
+  assert.equal(seen.ok, true);
+  assert.deepEqual(acted.map(input => input.action), ['open', 'open', 'open', 'click', 'press']);
+  assert.deepEqual(slept, [100, 1500]);
+  const never = { act: async () => ({ text: '开着的窗口：记事本。' }) }, gone = fakeClock();
+  const missing = await runProcedure(windows, {}, never, undefined, { clock: gone.clock });
+  assert.equal(missing.ok, false);
+  if (missing.ok || isPaused(missing)) return;
+  assert.equal(missing.step, 2); assert.equal(missing.reason, 'TIMEOUT');
+  assert.match(missing.error, /^等了 2 秒，没等到标题含「微信」的窗口（看了 21 次）$/);
+  assert.deepEqual(gone.slept, Array(20).fill(100));
+});
+
+test('a step that needs a yes pauses the run before it, and goes on from there only with one', async () => {
+  const procedure = parseProcedure({ name: 'gate_me', description: '人审门', params: {}, steps: [{ open: 'https://e.com/' }, { click: { role: 'button', name: '发送' }, confirm: '要发出去', outward: true }, { press: 'Enter' }] });
+  const events: string[] = [];
+  const paused = await runProcedure(procedure, {}, fakeDriver().driver, undefined, { gates: true, log: noted(events) });
+  assert.equal(isPaused(paused), true);
+  if (!isPaused(paused)) return;
+  assert.equal(paused.step, 2); assert.equal(paused.index, 1); assert.equal(paused.error, '要发出去');
+  assert.equal(paused.state.index, 1); assert.equal(paused.state.outwardDone, false);
+  assert.match(pausedText(paused), /^停在第 2 步（点 button 「发送」）前面，没有做：要发出去。要人批准才做这一步，批准前不会再动。$/);
+  assert.deepEqual(events, ['step']);
+  // Nobody to ask: the gates off, the step runs as it did before.
+  assert.equal((await runProcedure(procedure, {}, fakeDriver().driver)).ok, true);
+  assert.equal((await runProcedure(procedure, {}, fakeDriver().driver, undefined, { gates: true, sessionApproved: true })).ok, true);
+  // A yes is for the step it was asked about: the run goes on from it, and the next gate would ask again.
+  const calls: string[] = [];
+  const resumed = await runProcedure(procedure, {}, fakeDriver({ click: async () => { calls.push('click'); } }).driver, undefined, { gates: true, resume: { ...paused.state, approved: true } });
+  assert.equal(resumed.ok, true);
+  assert.deepEqual(calls, ['click']);
+  assert.equal(paused.state.approved, false, 'the paused run itself is not changed by going on');
+});
+
+test('an outward step through an app one asks about first is gated by default, wherever the app is named', () => {
+  const wechat = parseProcedure({ name: 'post_wechat', description: '发朋友圈', where: 'desktop', params: {}, steps: [{ open: '微信' }, { type: { text: 'hi', x: 1, y: 2 } }, { click: { x: 3, y: 4 }, outward: true }] });
+  assert.match(gateReason(wechat, wechat.steps[2]!, {})!, /^这一步会通过「微信」向外发出$/);
+  assert.equal(gateReason(wechat, wechat.steps[1]!, {}), undefined, 'nothing goes out yet');
+  const mail = parseProcedure({ name: 'mail_send', description: '发邮件', params: {}, steps: [{ open: 'https://mail.example.com/' }, { click: { role: 'button', name: 'Submit' }, outward: true }] });
+  assert.match(gateReason(mail, mail.steps[1]!, {})!, /^这一步会通过「.*」向外发出$/);
+  const plain = parseProcedure({ name: 'plain', description: '不问问', params: { text: { type: 'string' } }, steps: [{ open: 'https://e.com/' }, { type: { into: { role: 'textbox' }, text: '{{text}}' } }, { click: { role: 'button', name: '发送' }, outward: true }] });
+  assert.equal(gateReason(plain, plain.steps[2]!, { text: '给微信支付转账' }), undefined, 'what is typed is not where it goes');
 });
