@@ -106,6 +106,14 @@ test('a saved operation is found with computer_use and run with procedure_run, w
   await assert.rejects(s.run(s.tools(), 'procedure_run', { path: 'bilibili/没有' }), /没有 bilibili\/没有 这个操作/);
 });
 
+test('a run\'s summary comes first, filled with its values, above the values themselves', async t => {
+  const s = setup(t);
+  await s.run(s.tools(), 'procedure_save', { json: dm({ name: '读私信2', summary: '读了 {{uid}} 的私信' }) });
+  const out = await s.run(s.tools(), 'procedure_run', { path: 'bilibili/读私信2', args: { uid: '42' } });
+  assert.match(out, /^读了 42 的私信\n/);
+  assert.match(out, /"rows":\[\{"uid":"42","id":"m1","text":"你好"\}\]/, 'the values are still there for the agent to use');
+});
+
 test('computer_use without a target says what is broken', async t => {
   const s = setup(t, { extra: { health: () => ['专用浏览器没能打开：x'] } });
   assert.match(await s.run(s.tools(), 'computer_use', {}), /现在有问题的：\n- 专用浏览器没能打开：x$/);
@@ -188,7 +196,7 @@ test('an outward step through a gated app stops the run until a person answers: 
   s.library.save(JSON.stringify(gated()));
   const tools = s.tools();
   const first = await s.run(tools, 'procedure_run', { path: 'mail/发私信', args: { text: '在吗' } });
-  assert.match(first, /^停在第 3 步（点 button 「发送」）前面，没有做：这一步会通过「https:\/\/mail\.example\.com\/」向外发出。要人批准才做这一步，批准前不会再动。\n/);
+  assert.match(first, /^停在第 3 步（点 button 「发送」）前面，没有做：这一步会通过「https:\/\/mail\.example\.com\/」向外发出。要人批准才做这一步，批准前不会再动。批准时 procedure_run 只传 approve，不传 args。\n/);
   assert.deepEqual(JSON.parse(first.split('\n')[1]!), { status: 'awaiting_approval', runId: line(first).runId, step: 3, index: 2, reason: GATE_REASON, scope: 'once' });
   assert.match(line(first).runId, /^r-[0-9a-z]+-[0-9a-f]{6}$/);
   assert.match(first, new RegExp(`\\n把原因告诉用户，等回答：批准就再调 procedure_run，带同样的 path 和 approve \\{runId: "${line(first).runId}", decision: "once"\\}`));
@@ -273,7 +281,7 @@ test('a failing run writes down each retry, the reason and the end; a log that c
   const [file] = readdirSync(dir);
   assert.match(file!, /^r-[0-9a-z]+-[0-9a-f]{6}\.jsonl$/);
   const lines = logLines(dir, file!.slice(0, -'.jsonl'.length));
-  assert.deepEqual(lines.map(row => [row.event, row.attempt ?? null, row.reason ?? null]), [['start', null, null], ['step', null, null], ['retry', 2, null], ['retry', 3, null], ['step_failed', 3, 'ELEMENT_NOT_FOUND'], ['end', null, 'failed']]);
+  assert.deepEqual(lines.map(row => [row.event, row.attempt ?? null, row.reason ?? null]), [['start', null, null], ['step', null, null], ['retry', 2, 'ELEMENT_NOT_FOUND'], ['retry', 3, 'ELEMENT_NOT_FOUND'], ['step_failed', 3, 'ELEMENT_NOT_FOUND'], ['end', null, 'failed']]);
   assert.deepEqual([lines[2]!.step, lines[2]!.index, lines[2]!.procedure], ['点 button 「确定」', 1, 'other/再试']);
   // 记录写不进去：算故障，不算没跑通
   const blocked = join(dir, 'blocked'); writeFileSync(blocked, '');

@@ -33,7 +33,7 @@ export type Handoff = Failure & { handoff: true; label?: string; input: Args };
  * asks (its `confirm`, or the app it sends through), `outwardDone` what already went out, and `state` is where to go on from.
  */
 export type Paused = { ok: false; paused: true; step: number; index: number; label?: string; action: string; error: string; outwardDone: boolean; page: string; state: RunState };
-export type RunResult = { ok: true; rows: Row[]; values: Record<string, unknown> } | Failure | Handoff | Paused;
+export type RunResult = { ok: true; rows: Row[]; values: Record<string, unknown>; notes?: string[] } | Failure | Handoff | Paused;
 export const isPaused = (result: RunResult): result is Paused => !result.ok && 'paused' in result;
 export const isHandoff = (result: RunResult): result is Handoff => !result.ok && 'handoff' in result;
 /** Where a run is, so a paused one goes on from exactly there: the step it stopped at, what it read, and what it already did. */
@@ -41,6 +41,8 @@ export interface RunState {
   index: number; rows: Row[]; values: Record<string, unknown>; outwardDone: boolean;
   /** The steps whose `errorBranch` already fired: each may jump once a run, so branches can never loop. */
   branched: number[];
+  /** One line per step that failed and went to its branch, said at the end so "done" never hides it. */
+  branchNotes: string[];
   /** Set when the run goes on with a person's yes: it is for the step it stopped at, nothing later. */
   approved: boolean;
 }
@@ -245,7 +247,7 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Dri
 async function execute(procedure: Procedure, args: Args, driver: Driver | Hands, signal: AbortSignal | undefined, options: RunOptions): Promise<RunResult> {
   const hands = 'act' in driver ? driver : undefined;
   const clock = options.clock ?? REAL_CLOCK, log = options.log ?? (() => {});
-  const state: RunState = options.resume ?? { index: 0, rows: [], values: {}, outwardDone: false, branched: [], approved: false };
+  const state: RunState = { index: 0, rows: [], values: {}, outwardDone: false, branched: [], approved: false, ...(options.resume ?? {}), branchNotes: options.resume?.branchNotes ?? [] };
   const steps = procedure.steps as (Step | DesktopStep)[];
   // On the whole screen the agent's positions are pixels of a picture of it: one is taken first, so they are measured on this screen.
   if (procedure.where === 'screen') await hands!.act({ action: 'shot' });
@@ -261,7 +263,7 @@ async function execute(procedure: Procedure, args: Args, driver: Driver | Hands,
     const attempts = outward ? 1 : 1 + (step.retry?.times ?? 0);
     let failed: { error: string; reason: Reason } | undefined;
     for (let attempt = 1; attempt <= attempts; attempt++) {
-      if (attempt > 1) { log('retry', { step: action, index, attempt }); await clock.sleep(step.retry?.waitMs ?? 0, signal); }
+      if (attempt > 1) { log('retry', { step: action, index, attempt, ...(failed ? { reason: failed.reason } : {}) }); await clock.sleep(step.retry?.waitMs ?? 0, signal); }
       try {
         if (step.waitFor !== undefined) await waitFor(step.waitFor, args, driver, clock, signal);
         const delivery = hands ? await desktopAct(step as DesktopStep, args, hands, clock, signal) : await pageAct(step as Step, args, driver as Driver, state, signal).then(() => undefined);
@@ -289,6 +291,7 @@ async function execute(procedure: Procedure, args: Args, driver: Driver | Hands,
       if (target < 0 || again) return { ok: false, step: number, action, error: `${error}（分支「${branch}」${target < 0 ? '没有可去的步骤' : '这次运行已经走过一次，不再跳，防止死循环'}）`, reason: failed.reason, outwardDone: state.outwardDone, page };
       state.branched.push(index);
       log('branch', { step: action, index, reason: failed.reason });
+      state.branchNotes.push(`第 ${number} 步（${action}）没做成（${cut(failed.error, 80)}），走了分支「${branch}」。`);
       state.index = target;
       continue;
     }
@@ -298,7 +301,7 @@ async function execute(procedure: Procedure, args: Args, driver: Driver | Hands,
     }
     return { ok: false, step: number, action, error, reason: failed.reason, outwardDone: state.outwardDone, page };
   }
-  return { ok: true, rows: state.rows, values: state.values };
+  return { ok: true, rows: state.rows, values: state.values, ...(state.branchNotes.length ? { notes: state.branchNotes } : {}) };
 }
 
 /**
@@ -343,7 +346,7 @@ export function failureText(path: string, result: Failure | Handoff | Paused): s
 }
 /** What the agent is told at a gate: the run stopped before the step, nothing of it ran, and why it asks. */
 export const pausedText = (result: Paused) =>
-  `停在第 ${result.step} 步（${result.action}）前面，没有做：${result.error}。要人批准才做这一步，批准前不会再动。`;
+  `停在第 ${result.step} 步（${result.action}）前面，没有做：${result.error}。要人批准才做这一步，批准前不会再动。批准时 procedure_run 只传 approve，不传 args。`;
 
 /** Cuts by characters, not UTF-16 units, so an emoji is never split. */
 export const cut = (text: string, max: number) => { const chars = [...text]; return chars.length > max ? chars.slice(0, max).join('') + '…（截断）' : text; };
@@ -352,7 +355,16 @@ export const cut = (text: string, max: number) => { const chars = [...text]; ret
 export function resultText(result: Extract<RunResult, { ok: true }>): string {
   const out = { ...(result.rows.length ? { rows: result.rows } : {}), ...(Object.keys(result.values).length ? { values: result.values } : {}) };
   const text = Object.keys(out).length ? JSON.stringify(out) : '完成。';
-  return cut(text, 2000);
+  const notes = (result.notes ?? []).map(note => `\n${note}`).join('');
+  return cut(text + notes, 2000);
+}
+
+/** What a finished run says to the agent: the procedure's own summary of itself above its values, so a `summary` is not only for routines. */
+export function finishedText(procedure: Pick<Procedure, 'summary'>, result: Extract<RunResult, { ok: true }>, args: Args = {}): string {
+  const plain = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value);
+  const values = Object.fromEntries(Object.entries({ ...args, ...result.values }).map(([key, value]) => [key, plain(value)]));
+  const body = resultText(result);
+  return procedure.summary ? `${cut(substitute(procedure.summary, values), 500)}\n${body}` : body;
 }
 
 /** One line of the routine: the procedure's own summary, or its result; a failure is said as a failure, never as nothing. */

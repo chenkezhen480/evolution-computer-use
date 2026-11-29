@@ -278,6 +278,7 @@ test('an errorBranch jumps to its label once a run; a second time it stops inste
   assert.equal(result.ok, true, 'the run goes on from the labelled step to the end');
   assert.deepEqual(click.tries, ['{"anchor":{"role":"button","name":"回复"}}', '{"anchor":{"role":"button","name":"登录"}}']);
   assert.deepEqual(events, ['step', 'step_failed', 'branch', 'step']);
+  assert.deepEqual((result as { notes?: string[] }).notes, ['第 2 步（点 button 「回复」）没做成（页面上找不到 button 回复），走了分支「登录」。'], 'the agent is told the step failed and where the run went instead');
   const loop = one({ click: { role: 'button', name: '再试' }, onError: 'errorBranch', branch: 'again', label: 'again' });
   const round = flaky(9), gone: string[] = [];
   const outcome = await runProcedure(loop, {}, fakeDriver({ click: round.click }).driver, undefined, { log: noted(gone) });
@@ -325,7 +326,7 @@ test('a step that needs a yes pauses the run before it, and goes on from there o
   if (!isPaused(paused)) return;
   assert.equal(paused.step, 2); assert.equal(paused.index, 1); assert.equal(paused.error, '要发出去');
   assert.equal(paused.state.index, 1); assert.equal(paused.state.outwardDone, false);
-  assert.match(pausedText(paused), /^停在第 2 步（点 button 「发送」）前面，没有做：要发出去。要人批准才做这一步，批准前不会再动。$/);
+  assert.match(pausedText(paused), /^停在第 2 步（点 button 「发送」）前面，没有做：要发出去。要人批准才做这一步，批准前不会再动。批准时 procedure_run 只传 approve，不传 args。$/);
   assert.deepEqual(events, ['step']);
   // Nobody to ask: the gates off, the step runs as it did before.
   assert.equal((await runProcedure(procedure, {}, fakeDriver().driver)).ok, true);
