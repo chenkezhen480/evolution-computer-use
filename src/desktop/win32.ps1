@@ -35,6 +35,16 @@ public class TreeSnap {
 }
 /** What the registry keeps of a snapshot: which window and how many elements, never the content. */
 public class TreeKept { public string id { get; set; } public long hwnd { get; set; } public uint pid { get; set; } public string title { get; set; } public string createdAt { get; set; } public int elements { get; set; } }
+/** What became of one element of a kept snapshot when the agent refers to it again: where it is now (the client area, as in the snapshot), whether it moved, and what it still allows. */
+public class TreeHit {
+  public bool found { get; set; } public string why { get; set; } public string snapshot { get; set; } public int n { get; set; } public long hwnd { get; set; }
+  public string role { get; set; } public string name { get; set; } public TreeRect rect { get; set; } public bool offscreen { get; set; } public bool enabled { get; set; } public bool password { get; set; }
+  public string actions { get; set; } public bool moved { get; set; }
+  /** Where that window's client area starts on the screen, in screen pixels: with rect it places the element for the real mouse. */
+  public TreeRect origin { get; set; }
+}
+/** Acting on a kept element through UI Automation itself: the pattern that was used, or none, so that the caller clicks instead. */
+public class TreeAct { public string delivery { get; set; } public string pattern { get; set; } public bool pending { get; set; } public bool found { get; set; } public string why { get; set; } public string error { get; set; } }
 
 public static class Desk {
   [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
@@ -551,7 +561,8 @@ public static class Tree {
     }
   }
 
-  class Entry { public TreeKept meta; public Dictionary<int, int[]> ids; }
+  /** A kept snapshot: what it was of, and for every listed element the id UI Automation gave it and where it was, in screen pixels. */
+  class Entry { public TreeKept meta; public Dictionary<int, int[]> ids; public Dictionary<int, int[]> rects; }
   static object gate = new object();
   static int counter;
   static Dictionary<string, Entry> kept = new Dictionary<string, Entry>();
@@ -611,11 +622,133 @@ public static class Tree {
 
   static void Remember(TreeSnap snap) {
     lock (gate) {
-      var entry = new Entry { meta = new TreeKept { id = snap.snapshot, hwnd = snap.hwnd, pid = snap.pid, title = snap.title, createdAt = DateTime.UtcNow.ToString("o"), elements = snap.elements.Length }, ids = new Dictionary<int, int[]>() };
-      foreach (var node in snap.elements) if (node.runtimeId != null) entry.ids[node.n] = node.runtimeId;
+      var entry = new Entry {
+        meta = new TreeKept { id = snap.snapshot, hwnd = snap.hwnd, pid = snap.pid, title = snap.title, createdAt = DateTime.UtcNow.ToString("o"), elements = snap.elements.Length },
+        ids = new Dictionary<int, int[]>(), rects = new Dictionary<int, int[]>()
+      };
+      foreach (var node in snap.elements) if (node.runtimeId != null) {
+        entry.ids[node.n] = node.runtimeId;
+        entry.rects[node.n] = new[] { node.rect.x, node.rect.y, node.rect.w, node.rect.h };
+      }
       kept[snap.snapshot] = entry; order.Add(snap.snapshot);
       while (order.Count > KEEP) { kept.Remove(order[0]); order.RemoveAt(0); }
     }
+  }
+
+  static Entry Kept(string snapshotId) {
+    lock (gate) { Entry entry; if (!string.IsNullOrEmpty(snapshotId) && kept.TryGetValue(snapshotId, out entry)) return entry; }
+    throw new Exception("STALE_SNAPSHOT: " + snapshotId + " is not kept (only the last " + KEEP + " snapshots are); snapshot again");
+  }
+
+  /** The lookup of one element by the id UI Automation gave it, on its own MTA thread as the walk is: a busy window may take a moment to answer, so the caller waits a bounded time. */
+  class Seek {
+    public ManualResetEventSlim done = new ManualResetEventSlim(false);
+    public AutomationElement element; public Exception error;
+    public IntPtr window; public int[] runtimeId; public int tries;
+    public Seek(IntPtr window, int[] runtimeId, int tries) { this.window = window; this.runtimeId = runtimeId; this.tries = tries; }
+    public void Run() {
+      try {
+        using (Request().Activate()) {
+          var root = AutomationElement.FromHandle(window);
+          var condition = new PropertyCondition(AutomationElement.RuntimeIdProperty, runtimeId);
+          for (var i = 0; i < tries; i++) {
+            element = root.FindFirst(TreeScope.Descendants, condition);
+            if (element != null) break;
+            if (i + 1 < tries) Thread.Sleep(100);
+          }
+        }
+      } catch (Exception e) { error = e; }
+      finally { done.Set(); }
+    }
+  }
+
+  /** One pattern call, on its own MTA thread: a provider may block in Invoke for as long as what it opened (a menu, a dialog) is up, and the caller must not wait for that. */
+  class Act {
+    public ManualResetEventSlim done = new ManualResetEventSlim(false);
+    public AutomationElement element; public string pattern; public Exception error;
+    public Act(AutomationElement element) { this.element = element; }
+    public void Run() {
+      try {
+        if (Flag(element, AutomationElement.IsInvokePatternAvailableProperty)) { ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke(); pattern = "Invoke"; }
+        else if (Flag(element, AutomationElement.IsTogglePatternAvailableProperty)) { ((TogglePattern)element.GetCurrentPattern(TogglePattern.Pattern)).Toggle(); pattern = "Toggle"; }
+        else if (Flag(element, AutomationElement.IsSelectionItemPatternAvailableProperty)) { ((SelectionItemPattern)element.GetCurrentPattern(SelectionItemPattern.Pattern)).Select(); pattern = "Select"; }
+        else if (Flag(element, AutomationElement.IsExpandCollapsePatternAvailableProperty)) { ((ExpandCollapsePattern)element.GetCurrentPattern(ExpandCollapsePattern.Pattern)).Expand(); pattern = "Expand"; }
+      } catch (Exception e) { error = e; }
+      finally { done.Set(); }
+    }
+  }
+
+  class Spot { public TreeHit hit; public AutomationElement element; }
+
+  /**
+   * Element `n` of a kept snapshot, found again by its UI Automation id: where it is now, in the client area as in the snapshot, and
+   * whether it moved 4 px or more since. `found` is false when the element is gone, which the agent reads as a stale reference.
+   */
+  static Spot Locate(TreeKept meta, int n, int[] runtimeId, int[] was, int timeoutMs) {
+    var gone = new TreeHit { found = false, snapshot = meta.id, n = n, hwnd = meta.hwnd, why = "gone" };
+    var window = new IntPtr(meta.hwnd);
+    if (!IsWindow(window)) return new Spot { hit = gone };
+    if (timeoutMs < 1) timeoutMs = 1000;
+    var seek = new Seek(window, runtimeId, 3);
+    var thread = new Thread(seek.Run) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.MTA);
+    thread.Start();
+    seek.done.Wait(timeoutMs);
+    if (!seek.done.IsSet) throw new Exception("resolve: timed out after " + timeoutMs + " ms");
+    if (seek.error != null) throw new Exception("resolve: " + seek.error.GetType().Name + ": " + seek.error.Message + " at " + Frame(seek.error));
+    if (seek.element == null) return new Spot { hit = gone };
+    var found = Describe(seek.element);
+    if (found == null) return new Spot { hit = gone };
+    RECT c; POINT at = new POINT();
+    GetClientRect(window, out c); ClientToScreen(window, ref at);
+    var hit = new TreeHit {
+      found = true, snapshot = meta.id, n = n, hwnd = meta.hwnd, role = found.type.ProgrammaticName.Replace("ControlType.", ""), name = found.name,
+      rect = new TreeRect { x = found.rect.x - at.X, y = found.rect.y - at.Y, w = found.rect.w, h = found.rect.h },
+      origin = new TreeRect { x = at.X, y = at.Y, w = c.R, h = c.B },
+      offscreen = found.offscreen, enabled = found.enabled, password = found.password, actions = found.Actions,
+      moved = was != null && (Math.Abs(was[0] - found.rect.x) >= 4 || Math.Abs(was[1] - found.rect.y) >= 4)
+    };
+    return new Spot { hit = hit, element = seek.element };
+  }
+
+  /** Element `n` of kept snapshot `snapshotId` as it is now, for a click at its place; an unknown snapshot is an error, since nothing can be looked up at all. */
+  public static TreeHit Resolve(string snapshotId, int n, int timeoutMs) {
+    var entry = Kept(snapshotId);
+    int[] runtimeId, was;
+    lock (gate) {
+      if (!entry.ids.TryGetValue(n, out runtimeId)) return new TreeHit { found = false, why = "missing", snapshot = snapshotId, n = n, hwnd = entry.meta.hwnd };
+      entry.rects.TryGetValue(n, out was);
+    }
+    return Locate(entry.meta, n, runtimeId, was, timeoutMs).hit;
+  }
+
+  /**
+   * Element `n` of kept snapshot `snapshotId`, acted on through UI Automation itself where it offers a pattern: Invoke, else Toggle,
+   * else Select, else Expand. No input is sent and the window need not be in front. Nothing is done on a password box, or on what is
+   * disabled or off the screen; `delivery` is null when no pattern was used, so that the caller goes on to click it. `pending` says the
+   * provider was still busy when the time ran out, which happens when what it opened is still up: the action was delivered all the same.
+   */
+  public static TreeAct InvokePatternFirst(string snapshotId, int n, int timeoutMs) {
+    var entry = Kept(snapshotId);
+    int[] runtimeId, was;
+    lock (gate) {
+      if (!entry.ids.TryGetValue(n, out runtimeId)) return new TreeAct { found = false, why = "missing" };
+      entry.rects.TryGetValue(n, out was);
+    }
+    var spot = Locate(entry.meta, n, runtimeId, was, timeoutMs);
+    if (!spot.hit.found) return new TreeAct { found = false, why = spot.hit.why };
+    if (spot.hit.password) throw new Exception("refusing: #" + n + " is a password box");
+    if (!spot.hit.enabled) throw new Exception("refusing: #" + n + " is disabled");
+    if (spot.hit.offscreen) throw new Exception("refusing: #" + n + " is off the screen");
+    if (timeoutMs < 1) timeoutMs = 2000;
+    var act = new Act(spot.element);
+    var thread = new Thread(act.Run) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.MTA);
+    thread.Start();
+    act.done.Wait(timeoutMs);
+    if (!act.done.IsSet) return new TreeAct { delivery = "uia", pending = true, found = true };
+    if (act.error != null) return new TreeAct { found = true, error = act.error.GetType().Name + ": " + act.error.Message };
+    return new TreeAct { delivery = act.pattern == null ? null : "uia", pattern = act.pattern, found = true };
   }
 
   /** Everything an element is read by, fetched with the walk itself so that no second call per element is needed. */
@@ -1083,6 +1216,8 @@ function Run($op, $a) {
     'flashes' { return Flashes }
     'snapshot' { return [Tree]::Snapshot([long]$a.hwnd, [int]$a.budget, [int]$a.maxNodes, [int]$a.timeoutMs) }
     'snapshotRegistry' { return @{ snapshots = @([Tree]::Registry()); kept = 8 } }
+    'resolve' { return [Tree]::Resolve([string]$a.snapshot, [int]$a.n, [int]$a.timeoutMs) }
+    'invoke' { return [Tree]::InvokePatternFirst([string]$a.snapshot, [int]$a.n, [int]$a.timeoutMs) }
     default { throw "unknown op $op" }
   }
 }

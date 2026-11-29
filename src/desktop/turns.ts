@@ -1,8 +1,8 @@
 import type { Image } from '../shared/image.ts';
 import type { Recording } from './recording.ts';
 
-/** What one desktop action hands back: short text, and the picture the agent acts on (`caption` when it is not a picture of now). */
-export interface DesktopResult { text: string; image?: Image }
+/** What one desktop action hands back: short text, and the picture the agent acts on (`caption` when it is not a picture of now). `delivery` and `ref` (ref actions only) say how a click on a snapshot element reached the application, for the caller to read as well as the agent: `background` left the user's input alone (a UIA pattern or a posted message), `foreground` moved the real mouse; the finer level is in the text. */
+export interface DesktopResult { text: string; image?: Image; delivery?: 'background' | 'foreground'; ref?: string }
 export interface DesktopAction { at: string; action: string; app?: string; ok: boolean }
 
 /** What the agent is told once the user has stopped it: in the step that was cut off, and in every later one. */

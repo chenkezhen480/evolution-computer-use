@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import type { DesktopDriver } from './driver.ts';
 import { isRunning } from './processes.ts';
 import { createRecording } from './recording.ts';
-import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs, type SnapshotInput } from './snapshot.ts';
+import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs, type SnapshotInput, type SnapshotWindow } from './snapshot.ts';
+import { center, coarse, deliveryFallback, guard, INVOKE_MS, readInvoke, refTag, refText, resolveElement, type Click, type Element, type Level } from './ref.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { watching } from './watching.ts';
 
@@ -256,6 +257,41 @@ export function createDesktop(deps: {
     },
   });
 
+  /**
+   * A click on a snapshot element by its present place: through UI Automation itself where the element offers a pattern and the
+   * click is a plain one (no input at all, and the window need not be in front), else posted to the window at its center. When
+   * that fails too there is nothing left in background mode, and the agent is told so rather than left guessing.
+   */
+  async function deliver(target: Element, click: Click): Promise<{ level: Level; note: string }> {
+    const plain = !click.right && click.count === 1 && click.hold === 0;
+    let note = '';
+    if (plain) {
+      const act = readInvoke(await call('invoke', { snapshot: target.snapshot, n: target.n, timeoutMs: INVOKE_MS }), target);
+      if (act.done) return { level: 'uia', note: act.busy ? '程序还在忙，动作已经送达。' : '' };
+      if (act.error) note = `UIA Pattern 没做成（${act.error.length > 120 ? `${act.error.slice(0, 120)}…` : act.error}），改为点它。`;
+    }
+    try {
+      await call('click', { hwnd: target.hwnd, ...center(target.rect), ...click });
+      return { level: 'postmessage', note };
+    } catch (error) {
+      throw deliveryFallback(target, ['UIA Pattern', 'PostMessage'], error instanceof Error ? error.message : String(error), false);
+    }
+  }
+  /** The element's window becomes the one being worked on, so the picture after the action is of it even if it was never opened. */
+  function adopt(listed: SnapshotWindow): void {
+    if (window?.hwnd === listed.hwnd) return;
+    if (window?.pid !== listed.pid) known = undefined;
+    window = { hwnd: listed.hwnd, pid: listed.pid, app: listed.title || listed.exe };
+    view = undefined;
+  }
+  /** The first half of every ref action: which window, which snapshot, which element now, and nothing done on one that cannot be acted on. */
+  async function element(input: DesktopInput): Promise<{ target: Element; listed: SnapshotWindow | undefined }> {
+    const found = await resolveElement({ call, windows: list }, input, window);
+    return { target: guard(found.element), listed: found.window };
+  }
+  /** The picture mark of a click on an element: its present center, already in window pixels; none for a pattern, which clicked nothing. */
+  const mark = (level: Level, target: Element) => level === 'uia' ? undefined : center(target.rect);
+
   const run: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = {
     record: input => watch.record(input),
     stop: () => watch.stop(),
@@ -263,17 +299,39 @@ export function createDesktop(deps: {
     open: input => open(input.app),
     shot: () => shot(),
     click: async input => {
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        const { level, note } = await deliver(target, { right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
+        const result = await after(`${pressed('点击', input.hold)}${note}\n${refText(target, level, input)}。`, mark(level, target));
+        return { ...result, delivery: coarse(level), ref: refTag(target) };
+      }
       const at = onWindow(input.x, input.y);
       await call('click', { hwnd: current().hwnd, ...at, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
       return after(pressed('点击', input.hold), at);
     },
     drag: async input => {
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        const from = center(target.rect), to = onWindow(input.x2, input.y2);
+        await call('drag', { hwnd: target.hwnd, x: from.x, y: from.y, x2: to.x, y2: to.y, right: input.right === true, hold: holdMs(input.hold) });
+        return { ...await after(`${dragged(input.hold)}\n${refText(target, 'postmessage', input)}。`, from), delivery: 'background', ref: refTag(target) };
+      }
       const from = onWindow(input.x, input.y), to = onWindow(input.x2, input.y2);
       await call('drag', { hwnd: current().hwnd, x: from.x, y: from.y, x2: to.x, y2: to.y, right: input.right === true, hold: holdMs(input.hold) });
       return after(dragged(input.hold), to);
     },
     type: async input => {
       if (typeof input.text !== 'string' || !input.text) throw new Error('text 不能是空的');
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        const { level, note } = await deliver(target, { right: false, count: 1, hold: 0 });
+        await call('type', { hwnd: target.hwnd, text: input.text });
+        if (input.submit) await call('key', { hwnd: target.hwnd, vk: VK.return, modifiers: [] });
+        return { ...await after(`${input.submit ? '已输入并回车。' : '已输入。'}${note}\n${refText(target, level, input)}。`, mark(level, target)), delivery: coarse(level), ref: refTag(target) };
+      }
       const at = input.x !== undefined || input.y !== undefined ? onWindow(input.x, input.y) : undefined;
       if (at) await call('click', { hwnd: current().hwnd, ...at, right: false, count: 1 });
       await call('type', { hwnd: current().hwnd, text: input.text });
@@ -281,12 +339,25 @@ export function createDesktop(deps: {
       return after(input.submit ? '已输入并回车。' : '已输入。', at);
     },
     press: async input => {
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        const { level, note } = await deliver(target, { right: false, count: 1, hold: 0 });
+        await call('key', { hwnd: target.hwnd, ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
+        return { ...await after(`${pressed(`按 ${input.key}`, input.hold)}${note}\n${refText(target, level, input)}。`, mark(level, target)), delivery: coarse(level), ref: refTag(target) };
+      }
       await call('key', { hwnd: current().hwnd, ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
       return after(pressed(`按 ${input.key}`, input.hold));
     },
     scroll: async input => {
       const step = { up: [NOTCHES, 0], down: [-NOTCHES, 0], left: [0, -NOTCHES], right: [0, NOTCHES] }[String(input.direction)];
       if (!step) throw new Error('direction 只能是 up、down、left 或 right');
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        await call('scroll', { hwnd: target.hwnd, ...center(target.rect), up: step[0], right: step[1] });
+        return { ...await after(`已滚动。\n${refText(target, 'postmessage', input)}。`, center(target.rect)), delivery: 'background', ref: refTag(target) };
+      }
       if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
       const at = input.x === undefined && input.y === undefined ? onWindow(view.width / 2, view.height / 2) : onWindow(input.x, input.y);
       await call('scroll', { hwnd: current().hwnd, ...at, up: step[0], right: step[1] });
@@ -325,4 +396,8 @@ export interface DesktopInput extends SnapshotInput {
   hold?: number;
   /** For `record`: how long, and how far apart the frames are. For `review`: a stretch of the recording, or one moment of it. */
   seconds?: number; every?: number; from?: number; to?: number; at?: number; pause?: boolean;
+  /** For `click`, `drag`, `type`, `press` and `scroll`: the `#编号` of a snapshot element to act on, in place of x、y. */
+  ref?: string;
+  /** The snapshot the ref was listed in; without it the newest one of the target window. */
+  snapshot?: string;
 }
