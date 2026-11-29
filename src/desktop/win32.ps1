@@ -26,9 +26,11 @@ public class DeskShot {
   public bool unstable { get; set; }
   /** The original pixels as a file, for the caller to read text from; removed by the caller. */
   public string ocrFile { get; set; }
+  /** How many picture pixels one original pixel is (the cap and the fitting together), and where the picture's top left is in original pixels. */
+  public double scale { get; set; } public int regionX { get; set; } public int regionY { get; set; }
   /** How long the picture took, in milliseconds, before any text was read. */
   public int ms { get; set; }
-  /** Text the recognizer found, each `{text, cx, cy}` in original pixels, as the caller gave it; written by the caller after the picture. */
+  /** Text the recognizer found, each `{text, cx, cy}`; the recognizer gives original pixels and the caller turns them into picture pixels, the ones the agent clicks with. */
   public object[] ocr { get; set; }
   /** The language the recognizer read in, and how long it took; or why it could not, in which case `ocr` is empty. */
   public string ocrLanguage { get; set; } public int ocrMs { get; set; } public string ocrError { get; set; }
@@ -241,22 +243,24 @@ public static class Desk {
     return small;
   }
   /**
-   * A light grid on the original pixels: a hairline every 200, and every 400 the pixel count along the top and the
-   * left edge, in letters sized so that they still read after the shrink to the cap (k) and at 200% screens.
+   * A light grid on the picture's own pixels: a hairline every 200 of them, and every 400 the count along the top and
+   * the left edge, so a number read here is the pixel the agent clicks with. It is drawn on the original pixels, where
+   * 200 picture pixels are 200 / k original ones, in letters sized to still read after the shrink to the cap (k) and at 200% screens.
    */
   static void Grid(Bitmap full, double k) {
     using (var g = Graphics.FromImage(full)) {
+      int step = Math.Max(1, (int)Math.Round(200 / k)), every = Math.Max(step, (int)Math.Round(400 / k));
       using (var pen = new Pen(Color.FromArgb(96, 128, 128, 128), 1f)) {
-        for (int x = 200; x < full.Width; x += 200) g.DrawLine(pen, x, 0, x, full.Height);
-        for (int y = 200; y < full.Height; y += 200) g.DrawLine(pen, 0, y, full.Width, y);
+        for (int x = step; x < full.Width; x += step) g.DrawLine(pen, x, 0, x, full.Height);
+        for (int y = step; y < full.Height; y += step) g.DrawLine(pen, 0, y, full.Width, y);
       }
       // 18 picture pixels once shrunk, so on the original they are 18 / k; at least 18, so a full-size picture keeps letters small.
       float size = (float)Math.Max(18, Math.Round(18 / Math.Max(k, 0.01)));
       using (var font = new Font("Segoe UI", size, FontStyle.Regular, GraphicsUnit.Pixel))
       using (var paper = new SolidBrush(Color.FromArgb(160, 255, 255, 255)))
       using (var ink = new SolidBrush(Color.FromArgb(200, 0, 0, 0))) {
-        for (int x = 400; x < full.Width; x += 400) { string t = x.ToString(); var box = g.MeasureString(t, font); g.FillRectangle(paper, x + 2, 2, box.Width + 4, box.Height); g.DrawString(t, font, ink, x + 4, 2); }
-        for (int y = 400; y < full.Height; y += 400) { string t = y.ToString(); var box = g.MeasureString(t, font); g.FillRectangle(paper, 2, y + 2, box.Width + 4, box.Height); g.DrawString(t, font, ink, 4, y + 2); }
+        for (int x = every; x < full.Width; x += every) { string t = Math.Round(x * k).ToString(); var box = g.MeasureString(t, font); g.FillRectangle(paper, x + 2, 2, box.Width + 4, box.Height); g.DrawString(t, font, ink, x + 4, 2); }
+        for (int y = every; y < full.Height; y += every) { string t = Math.Round(y * k).ToString(); var box = g.MeasureString(t, font); g.FillRectangle(paper, 2, y + 2, box.Width + 4, box.Height); g.DrawString(t, font, ink, 4, y + 2); }
       }
     }
   }
@@ -288,7 +292,7 @@ public static class Desk {
       // A recording keeps hundreds of frames, which as PNG would run to hundreds of megabytes.
       picture.Save(file, file.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ? ImageFormat.Jpeg : ImageFormat.Png);
       // What the agent is told the window is: the original's size, so its pixels on the picture map back whatever the cap did.
-      return new DeskShot { width = ow, height = oh, clientWidth = srcW, clientHeight = srcH, print = Print(picture), left = left, top = top, unstable = unstable, ocrFile = ocrFile, ms = (int)clock.ElapsedMilliseconds };
+      return new DeskShot { width = ow, height = oh, clientWidth = srcW, clientHeight = srcH, print = Print(picture), left = left, top = top, unstable = unstable, ocrFile = ocrFile, ms = (int)clock.ElapsedMilliseconds, scale = k * scale, regionX = (int)Math.Round(part.X / k), regionY = (int)Math.Round(part.Y / k) };
     }
   }
 
@@ -1484,7 +1488,14 @@ public static class Flash {
 function Decorate($shot, $a) {
   if ($shot -and $a.ocr -eq $true -and $shot.ocrFile) {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    try { $read = OcrLines $shot.ocrFile; $shot.ocr = @($read.lines); $shot.ocrLanguage = $read.language }
+    try {
+      $read = OcrLines $shot.ocrFile
+      # The recognizer works on the original pixels; the agent clicks with picture pixels, so each center is moved the same way the picture was.
+      $k = [double]$shot.scale; if ($k -le 0) { $k = 1 }
+      $ox = [int]$shot.regionX; $oy = [int]$shot.regionY
+      $shot.ocr = @($read.lines | ForEach-Object { @{ text = $_.text; cx = [int](($_.cx - $ox) * $k); cy = [int](($_.cy - $oy) * $k) } })
+      $shot.ocrLanguage = $read.language
+    }
     catch { $shot.ocr = @(); $shot.ocrError = $_.Exception.Message }
     $shot.ocrMs = [int]$clock.ElapsedMilliseconds
     Remove-Item -LiteralPath $shot.ocrFile -Force -ErrorAction SilentlyContinue

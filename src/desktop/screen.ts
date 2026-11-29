@@ -239,8 +239,9 @@ export function createScreen(deps: {
       // Read only, through the administrator's helper so an administrator's window can be read too; positions in screen-shot pixels.
       const listed = await eyes('windows');
       const chosen = findSnapshotWindow(((listed.windows as Listed[] | undefined) ?? []), Number(listed.foreground ?? 0), input.target);
+      // Positions in the last screen shot's pixels (the ones a click takes): view.scale is original pixels per shot pixel, so divided, not multiplied.
       const data = parseSnapshot(await hands('snapshot', { hwnd: chosen.hwnd, ...snapshotArgs(input) }));
-      const text = formatSnapshot(data, { origin: { x: 0, y: 0, w: 0, h: 0 }, scale: view?.scale ?? 1 });
+      const text = formatSnapshot(data, view ? { origin: { x: view.left, y: view.top, w: 0, h: 0 }, scale: 1 / view.scale } : { origin: { x: 0, y: 0, w: 0, h: 0 }, scale: 1 });
       return { text: view ? text : `${text}\n（还没截过屏，位置按屏幕像素写；先 desktop shot，再按截图比例换算。）` };
     },
   };

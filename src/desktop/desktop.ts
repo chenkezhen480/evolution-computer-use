@@ -390,7 +390,8 @@ export function createDesktop(deps: {
       if (!target && window && listed.windows.some(entry => entry.hwnd === window?.hwnd)) target = { hwnd: window.hwnd };
       const chosen = findSnapshotWindow(listed.windows, listed.foreground, target);
       const data = parseSnapshot(await call('snapshot', { hwnd: chosen.hwnd, ...snapshotArgs(input) }));
-      return { text: formatSnapshot(data) };
+      // Positions in the window's picture pixels: relative to the window, divided by the cap when the picture was shrunk.
+      return { text: formatSnapshot(data, view ? { origin: data.rect, scale: 1 / view.scale } : undefined) };
     },
   };
 
