@@ -34,7 +34,7 @@ test('foreground mode sees the whole screen and acts with the real mouse and key
   const screen = createScreen({ hands: h.hands, eyes: h.eyes, settleMs: 0, lingerMs: 20, companion: () => '鲸鲸' });
   await assert.rejects(screen.act({ action: 'click', x: 1, y: 1 }), /还没看过屏幕：先 desktop shot/);
   const shot = await screen.act({ action: 'shot' });
-  assert.match(shot.text, /^整个屏幕的截图附在结果里（1280×800）/);
+  assert.match(shot.text, /^整个屏幕的截图附在结果里（截图 1280×800，原图 2560×1600）/);
   await screen.act({ action: 'click', x: 640, y: 400, double: true });
   assert.deepEqual(h.by('hands').find(([op]) => op === 'rclick')?.[1], { x: -1280, y: 800, right: false, count: 2, hold: 0 }, 'picture pixels doubled, from the screen\'s own left edge');
   assert.equal(h.by('hands').filter(([op]) => op === 'screen').at(-1)?.[1].markX, 1280, 'the red circle is drawn on the picture, not the screen');

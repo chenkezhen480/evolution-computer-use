@@ -33,7 +33,7 @@ function setup(windows: typeof WECHAT[] = [TERMINAL, WECHAT], overrides: Record<
 test('an open window is pictured; her pixels are mapped to the window and she sees the result', async () => {
   const s = setup();
   const opened = await s.desktop.act({ action: 'open', app: '微信' });
-  assert.match(opened.text, /^微信 的截图附在结果里（1280×1024）。按图上的像素用 desktop click 带 x、y/);
+  assert.match(opened.text, /^微信 的截图附在结果里（截图 1280×1024，原图 1600×1280）。按图上的像素用 desktop click 带 x、y/);
   assert.deepEqual(opened.image, { data: Buffer.from('png'), mediaType: 'image/png' });
   assert.equal(s.calls.find(([op]) => op === 'shot')![1].hwnd, WECHAT.hwnd);
   const clicked = await s.desktop.act({ action: 'click', x: 200, y: 400 });

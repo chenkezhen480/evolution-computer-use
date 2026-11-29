@@ -120,7 +120,7 @@ test('desktop click by ref: the newest snapshot of the target window, the elemen
   assert.equal(s.of('shot')[0]![1].hwnd, WECHAT.hwnd, 'the picture after is of the element\'s window, never opened by name');
   assert.equal(result.delivery, 'background');
   assert.equal(result.ref, '#7@s4');
-  assert.equal(result.text, '已点击。\nref #7（Button "保存"，快照 s4）\n投递：UIA Pattern（后台，无输入）。微信 的截图附在结果里（1280×1024）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。', 'ref lines end with a full stop, then the picture\'s line');
+  assert.equal(result.text, '已点击。\nref #7（Button "保存"，快照 s4）\n投递：UIA Pattern（后台，无输入）。微信 的截图附在结果里（截图 1280×1024，原图 1750×1400）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。', 'ref lines end with a full stop, then the picture\'s line');
   assert.ok(result.image, 'a picture follows the action');
   assert.ok(!s.ops().includes('open') && !s.ops().includes('type'), 'no other input');
 });
