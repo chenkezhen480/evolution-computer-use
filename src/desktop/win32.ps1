@@ -20,7 +20,19 @@ using System.Threading;
 using System.Windows.Automation;
 
 public class DeskWindow { public long hwnd { get; set; } public long owner { get; set; } public uint pid { get; set; } public string exe { get; set; } public string title { get; set; } public bool minimized { get; set; } public int width { get; set; } public int height { get; set; } }
-public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } }
+public class DeskShot {
+  public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; }
+  /** The window moved or resized while the picture was taken, twice in a row: its pixels may not be where they look. */
+  public bool unstable { get; set; }
+  /** The original pixels as a file, for the caller to read text from; removed by the caller. */
+  public string ocrFile { get; set; }
+  /** How long the picture took, in milliseconds, before any text was read. */
+  public int ms { get; set; }
+  /** Text the recognizer found, each `{text, cx, cy}` in original pixels, as the caller gave it; written by the caller after the picture. */
+  public object[] ocr { get; set; }
+  /** The language the recognizer read in, and how long it took; or why it could not, in which case `ocr` is empty. */
+  public string ocrLanguage { get; set; } public int ocrMs { get; set; } public string ocrError { get; set; }
+}
 /** A rectangle in screen pixels, as UI Automation reports it. */
 public class TreeRect { public int x { get; set; } public int y { get; set; } public int w { get; set; } public int h { get; set; } }
 /** One element of a window's interface as the agent reads it in a snapshot: what it is, where, and what can be done with it. */
@@ -120,38 +132,65 @@ public static class Desk {
     return h;
   }
 
+  /** The window's frame and state as one word: two reads of a window that held still are the same word. */
+  static string Frame(IntPtr window) {
+    RECT r; GetWindowRect(window, out r);
+    return r.L + "," + r.T + "," + r.R + "," + r.B + "," + (IsIconic(window) ? 1 : 0);
+  }
   /**
-   * The client area as the window itself draws it, covered or not; a part of it when w > 0. The picture is shrunk to
-   * fit `edge` and enlarged at most `grow` times, so a small part can be looked at closely.
+   * The client area as the window itself draws it, covered or not; a part of it when w > 0. The window is looked at
+   * before and after the capture: a frame that changed is captured again once, and a window that still moves is
+   * pictured with `unstable` set, so the agent is told its coordinates may be off. The picture is shrunk to fit `edge`
+   * and enlarged at most `grow` times, so a small part can be looked at closely. Before that, the original pixels are
+   * shrunk once to fit capW x capH when either is given (the 1080p cap: coordinates keep their mapping through
+   * `clientWidth`, which stays the original's), a light grid is drawn on them when `grid` is set, and they are kept in
+   * a file when `ocr` is set, for the caller to read text from. `fullRes` on the caller's side passes 0 for both.
    */
-  public static DeskShot Shot(long hwnd, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
+  public static DeskShot Shot(long hwnd, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int capW, int capH, bool grid, bool ocr) {
     Aware();
     var window = Live(hwnd);
+    var clock = System.Diagnostics.Stopwatch.StartNew();
     RECT c;
     GetClientRect(window, out c);
     if (c.R <= 0 || c.B <= 0) throw new Exception("the window has no client area");
-    using (var full = new Bitmap(c.R, c.B, PixelFormat.Format32bppArgb)) {
-      using (var g = Graphics.FromImage(full)) {
-        var dc = g.GetHdc();
-        // PW_CLIENTONLY | PW_RENDERFULLCONTENT: without the second flag GPU-drawn windows come out black.
-        bool drawn;
-        try { drawn = PrintWindow(window, dc, 3); } finally { g.ReleaseHdc(dc); }
-        if (!drawn) {
-          uint pid; GetWindowThreadProcessId(window, out pid);
-          throw new Exception(Elevated(pid) ? "ELEVATED: the window belongs to a program running as administrator" : "PrintWindow failed");
-        }
-      }
-      return Render(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0);
+    bool unstable = false;
+    // The frame is read immediately before the capture and immediately after it: the same word means the window held still.
+    string before = Frame(window);
+    var full = Capture(window, c.R, c.B);
+    if (before != Frame(window)) {
+      // The window moved under the capture: once more, from a frame read immediately before it.
+      full.Dispose();
+      before = Frame(window);
+      full = Capture(window, c.R, c.B);
+      unstable = before != Frame(window);
     }
+    using (full) return Finish(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0, capW, capH, grid, ocr, unstable, clock);
   }
   /** The whole screen (every monitor), as foreground mode sees it; positions on it are screen positions from left, top. */
-  public static DeskShot Screen(string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
+  public static DeskShot Screen(string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int capW, int capH, bool grid, bool ocr) {
     Aware();
+    var clock = System.Diagnostics.Stopwatch.StartNew();
     int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
     using (var full = new Bitmap(width, height, PixelFormat.Format32bppArgb)) {
       using (var g = Graphics.FromImage(full)) g.CopyFromScreen(left, top, 0, 0, full.Size);
-      return Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top);
+      return Finish(full, file, edge, grow, x, y, w, h, markX, markY, left, top, capW, capH, grid, ocr, false, clock);
     }
+  }
+  /** The client area into a fresh bitmap of its own size, as the window draws it; an administrator's window is named. */
+  static Bitmap Capture(IntPtr window, int width, int height) {
+    var full = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+    using (var g = Graphics.FromImage(full)) {
+      var dc = g.GetHdc();
+      // PW_CLIENTONLY | PW_RENDERFULLCONTENT: without the second flag GPU-drawn windows come out black.
+      bool drawn;
+      try { drawn = PrintWindow(window, dc, 3); } finally { g.ReleaseHdc(dc); }
+      if (!drawn) {
+        full.Dispose();
+        uint pid; GetWindowThreadProcessId(window, out pid);
+        throw new Exception(Elevated(pid) ? "ELEVATED: the window belongs to a program running as administrator" : "PrintWindow failed");
+      }
+    }
+    return full;
   }
   /** A process the helper cannot read the token of runs above it: as administrator, or protected. */
   static bool Elevated(uint pid) {
@@ -160,20 +199,74 @@ public static class Desk {
     try { IntPtr token; if (!OpenProcessToken(process, 0x8, out token)) return true; CloseHandle(token); return false; }
     finally { CloseHandle(process); }
   }
-  /** A part of `full` (all of it when w is 0), fitted to `edge` and enlarged at most `grow` times, with the last click marked. */
-  static DeskShot Render(Bitmap full, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int left, int top) {
+  /**
+   * A picture on its way out: the original pixels shrunk once to the cap, gridded, kept for text, then the part of it
+   * asked for, fitted to `edge` and enlarged at most `grow` times, with the last click marked.
+   */
+  static DeskShot Finish(Bitmap full, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int left, int top, int capW, int capH, bool grid, bool ocr, bool unstable, System.Diagnostics.Stopwatch clock) {
+    // The cap: k is how many picture pixels one original pixel is from here on; the region and the mark are in original pixels.
+    double k = Fit(full.Width, full.Height, capW, capH);
+    if (grid) Grid(full, k);
+    string ocrFile = null;
+    if (ocr) { ocrFile = System.IO.Path.GetTempFileName().Replace(".tmp", ".png"); full.Save(ocrFile, ImageFormat.Png); }
+    if (k >= 1) return Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top, 1, full.Width, full.Height, unstable, ocrFile, clock);
+    int ow = Math.Max(1, Math.Min(capW > 0 ? capW : int.MaxValue, (int)Math.Round(full.Width * k))), oh = Math.Max(1, Math.Min(capH > 0 ? capH : int.MaxValue, (int)Math.Round(full.Height * k)));
+    using (var small = Shrink(full, ow, oh)) return Render(small, file, edge, grow, x, y, w, h, markX, markY, left, top, k, full.Width, full.Height, unstable, ocrFile, clock);
+  }
+  /** How far a width x height picture is shrunk to fit within capW x capH on both sides; never enlarged, 1 when it already fits. */
+  static double Fit(int width, int height, int capW, int capH) {
+    if (capW <= 0 && capH <= 0) return 1;
+    double k = Math.Min(capW > 0 ? (double)capW / width : double.MaxValue, capH > 0 ? (double)capH / height : double.MaxValue);
+    return Math.Min(k, 1);
+  }
+  /** Shrunk once with the best interpolation there is, so the cap costs as little sharpness as it can. */
+  static Bitmap Shrink(Bitmap full, int width, int height) {
+    var small = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+    using (var g = Graphics.FromImage(small)) {
+      g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+      g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+      g.CompositingMode = CompositingMode.SourceCopy;
+      g.DrawImage(full, new Rectangle(0, 0, width, height), new Rectangle(0, 0, full.Width, full.Height), GraphicsUnit.Pixel);
+    }
+    return small;
+  }
+  /**
+   * A light grid on the original pixels: a hairline every 200, and every 400 the pixel count along the top and the
+   * left edge, in letters sized so that they still read after the shrink to the cap (k) and at 200% screens.
+   */
+  static void Grid(Bitmap full, double k) {
+    using (var g = Graphics.FromImage(full)) {
+      using (var pen = new Pen(Color.FromArgb(96, 128, 128, 128), 1f)) {
+        for (int x = 200; x < full.Width; x += 200) g.DrawLine(pen, x, 0, x, full.Height);
+        for (int y = 200; y < full.Height; y += 200) g.DrawLine(pen, 0, y, full.Width, y);
+      }
+      // 18 picture pixels once shrunk, so on the original they are 18 / k; at least 18, so a full-size picture keeps letters small.
+      float size = (float)Math.Max(18, Math.Round(18 / Math.Max(k, 0.01)));
+      using (var font = new Font("Segoe UI", size, FontStyle.Regular, GraphicsUnit.Pixel))
+      using (var paper = new SolidBrush(Color.FromArgb(160, 255, 255, 255)))
+      using (var ink = new SolidBrush(Color.FromArgb(200, 0, 0, 0))) {
+        for (int x = 400; x < full.Width; x += 400) { string t = x.ToString(); var box = g.MeasureString(t, font); g.FillRectangle(paper, x + 2, 2, box.Width + 4, box.Height); g.DrawString(t, font, ink, x + 4, 2); }
+        for (int y = 400; y < full.Height; y += 400) { string t = y.ToString(); var box = g.MeasureString(t, font); g.FillRectangle(paper, 2, y + 2, box.Width + 4, box.Height); g.DrawString(t, font, ink, 4, y + 2); }
+      }
+    }
+  }
+  /** A part of `full` (all of it when w is 0; the part's pixels are original ones, scaled by k), fitted to `edge` and enlarged at most `grow` times, with the last click marked. `srcW` x `srcH` is the original the agent's pixels map back to. */
+  static DeskShot Render(Bitmap full, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int left, int top, double k, int srcW, int srcH, bool unstable, string ocrFile, System.Diagnostics.Stopwatch clock) {
     var whole = new Rectangle(0, 0, full.Width, full.Height);
-    var part = w > 0 ? Rectangle.Intersect(new Rectangle(x, y, w, h), whole) : whole;
+    // The region and the mark come in original pixels; on this picture they are k times as near the corner.
+    int px = (int)Math.Round(x * k), py = (int)Math.Round(y * k), pw = (int)Math.Round(w * k), ph = (int)Math.Round(h * k);
+    var part = w > 0 ? Rectangle.Intersect(new Rectangle(px, py, pw, ph), whole) : whole;
     if (part.Width <= 0 || part.Height <= 0) throw new Exception("the region is outside the picture");
-    double k = Math.Min(grow, (double)edge / Math.Max(part.Width, part.Height));
-    int ow = Math.Max(1, (int)Math.Round(part.Width * k)), oh = Math.Max(1, (int)Math.Round(part.Height * k));
+    double fit = edge > 0 ? (double)edge / Math.Max(part.Width, part.Height) : double.MaxValue;
+    double scale = Math.Min(grow, fit);
+    int ow = Math.Max(1, (int)Math.Round(part.Width * scale)), oh = Math.Max(1, (int)Math.Round(part.Height * scale));
     using (var picture = new Bitmap(ow, oh)) {
       using (var g = Graphics.FromImage(picture)) {
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.DrawImage(full, new Rectangle(0, 0, ow, oh), part, GraphicsUnit.Pixel);
         // Where the last click landed, so a miss of a few pixels is seen and corrected rather than repeated.
         if (markX >= 0 && markY >= 0) {
-          float cx = (float)((markX - part.X) * k), cy = (float)((markY - part.Y) * k);
+          float cx = (float)((markX * k - part.X) * scale), cy = (float)((markY * k - part.Y) * scale);
           using (var pen = new Pen(Color.Red, 3)) {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.DrawEllipse(pen, cx - 14, cy - 14, 28, 28);
@@ -184,7 +277,8 @@ public static class Desk {
       }
       // A recording keeps hundreds of frames, which as PNG would run to hundreds of megabytes.
       picture.Save(file, file.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ? ImageFormat.Jpeg : ImageFormat.Png);
-      return new DeskShot { width = ow, height = oh, clientWidth = full.Width, clientHeight = full.Height, print = Print(picture), left = left, top = top };
+      // What the agent is told the window is: the original's size, so its pixels on the picture map back whatever the cap did.
+      return new DeskShot { width = ow, height = oh, clientWidth = srcW, clientHeight = srcH, print = Print(picture), left = left, top = top, unstable = unstable, ocrFile = ocrFile, ms = (int)clock.ElapsedMilliseconds };
     }
   }
 
@@ -859,7 +953,7 @@ $listener = $null
 $asTask = $null
 function Await($operation, $type) {
   $task = $asTask.MakeGenericMethod($type).Invoke($null, @($operation))
-  if (-not $task.Wait(15000)) { throw 'the notification listener did not answer' }
+  if (-not $task.Wait(15000)) { throw 'a Windows Runtime call did not answer in time' }
   return $task.Result
 }
 function Notifications {
@@ -882,6 +976,51 @@ function Notifications {
     @{ id = [long]$one.Id; app = $app; appId = $appId; at = $one.CreationTime.UtcDateTime.ToString('o'); texts = @($texts) }
   }
   return @{ notifications = @($list) }
+}
+
+# Text on a picture, read by Windows' own recognizer (Windows Runtime): loaded on first use like the notification
+# listener, so a machine without the engine still gets every other picture. Chinese is asked for when Windows has
+# it, else the user's own languages; the original pixels are what it reads, so what it finds is in original pixels.
+$ocrLoaded = $false
+$ocrEngine = $null
+function OcrInit {
+  if ($script:ocrLoaded) { return }
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+  $script:asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+  # The languages Windows can read here; zh-Hans when it is among them, else whatever the user writes in.
+  $languages = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag })
+  $engine = $null
+  if ($languages -contains 'zh-Hans') { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('zh-Hans')) }
+  if ($null -eq $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+  if ($null -eq $engine) { throw "no OCR language on this machine (has: $($languages -join ', '))" }
+  $script:ocrEngine = $engine
+  $script:ocrLanguages = $languages
+  $script:ocrLoaded = $true
+}
+function OcrLines($file) {
+  OcrInit
+  $stream = $null
+  try {
+    $storage = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($file)) ([Windows.Storage.StorageFile])
+    $stream = Await ($storage.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $result = Await ($script:ocrEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $lines = foreach ($line in $result.Lines) {
+      # The line's box is the spread of its words; what is told is the center of it, in original pixels.
+      $left = [double]::MaxValue; $top = [double]::MaxValue; $right = [double]::MinValue; $bottom = [double]::MinValue
+      foreach ($word in $line.Words) { $r = $word.BoundingRect; if ($r.X -lt $left) { $left = $r.X }; if ($r.Y -lt $top) { $top = $r.Y }; if (($r.X + $r.Width) -gt $right) { $right = $r.X + $r.Width }; if (($r.Y + $r.Height) -gt $bottom) { $bottom = $r.Y + $r.Height } }
+      if ($right -lt $left) { continue }
+      @{ text = [string]$line.Text; cx = [int](($left + $right) / 2); cy = [int](($top + $bottom) / 2) }
+    }
+    return @{ lines = @($lines); language = $script:ocrEngine.RecognizerLanguage.LanguageTag }
+  } finally { if ($null -ne $stream) { $stream.Dispose() } }
 }
 
 # What the user sees while the agent works: a capsule at the top of the screen and a soft glow around the window the agent
@@ -1207,12 +1346,29 @@ public static class Flash {
   return @{ flashes = @([Flash]::Take()) }
 }
 
+# A picture the helper took, with its text read when it was asked for: the recognizer's failure never loses the picture,
+# it is told as ocrError instead. (No backticks here: outside a here-string one escapes the line's end in PowerShell 5.1.)
+function Decorate($shot, $a) {
+  if ($shot -and $a.ocr -eq $true -and $shot.ocrFile) {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    try { $read = OcrLines $shot.ocrFile; $shot.ocr = @($read.lines); $shot.ocrLanguage = $read.language }
+    catch { $shot.ocr = @(); $shot.ocrError = $_.Exception.Message }
+    $shot.ocrMs = [int]$clock.ElapsedMilliseconds
+    Remove-Item -LiteralPath $shot.ocrFile -Force -ErrorAction SilentlyContinue
+    $shot.ocrFile = $null
+  } elseif ($shot) { $shot.ocrFile = $null }
+  return $shot
+}
+
 function Run($op, $a) {
   switch ($op) {
     'windows' { return @{ windows = @([Desk]::Windows()); foreground = [Desk]::Foreground() } }
     'apps' { return @{ apps = @(Get-StartApps | ForEach-Object { @{ name = $_.Name; appId = $_.AppID } }) } }
     'launch' { Start-Process "shell:AppsFolder\$($a.appId)"; return @{} }
-    'shot' { return [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
+    'shot' {
+      $shot = [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY, [int]$a.capW, [int]$a.capH, [bool]$a.grid, [bool]$a.ocr)
+      return (Decorate $shot $a)
+    }
     'click' { [Desk]::Click([long]$a.hwnd, [int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }
     'scroll' { [Desk]::Scroll([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.up, [int]$a.right); return @{} }
     'type' { [Desk]::Type([long]$a.hwnd, [string]$a.text); return @{} }
@@ -1221,7 +1377,10 @@ function Run($op, $a) {
     'refocus' { return @{ refocused = [Desk]::Refocus([long]$a.hwnd) } }
     'tray' { return @{ result = [Desk]::Tray([string]$a.name); cursor = [Desk]::Cursor() } }
     'cursor' { return @{ cursor = [Desk]::Cursor() } }
-    'screen' { return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
+    'screen' {
+      $shot = [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY, [int]$a.capW, [int]$a.capH, [bool]$a.grid, [bool]$a.ocr)
+      return (Decorate $shot $a)
+    }
     'drag' { [Desk]::Drag([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.x2, [int]$a.y2, [bool]$a.right, [int]$a.hold); return @{} }
     'rdrag' { [Desk]::RealDrag([int]$a.x, [int]$a.y, [int]$a.x2, [int]$a.y2, [bool]$a.right, [int]$a.hold); return @{} }
     'rclick' { [Desk]::RealClick([int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }

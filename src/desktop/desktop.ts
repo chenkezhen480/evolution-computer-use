@@ -5,6 +5,7 @@ import type { DesktopDriver } from './driver.ts';
 import { isRunning } from './processes.ts';
 import { createRecording } from './recording.ts';
 import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs, type SnapshotInput } from './snapshot.ts';
+import { shotCaption, shotNotes, shotOptions, type OcrLine, type ShotOptions, type Taken } from './polish.ts';
 import { createTakeover } from './takeover.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { watching } from './watching.ts';
@@ -14,7 +15,7 @@ export { STOPPED, type DesktopAction, type DesktopResult } from './turns.ts';
 export type Desktop = ReturnType<typeof createDesktop>;
 
 /** The screenshot's long edge; the agent's coordinates are in this image's pixels and are mapped back to the window's. */
-export const IMAGE_EDGE = 1280;
+export const IMAGE_EDGE = 1920;
 /** A zoomed part is enlarged at most this many times, past which it only gets blurrier. */
 export const ZOOM_GROW = 4;
 const WINDOWS_SHOWN = 30;
@@ -143,19 +144,29 @@ export function createDesktop(deps: {
     const what = [appeared.length ? `出现了${appeared.join('、')}` : '', gone.length ? `关掉了${gone.join('、')}` : ''].filter(Boolean).join('，');
     return `\n窗口变了：${what}（在上一次${acted.what}之后 ${((Date.now() - acted.at) / 1000).toFixed(1)} 秒内）。窗口是过一会儿才变的；存成操作时，用到它的那一步前面要加 wait，回放时步与步之间不停。`;
   }
-  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string }> {
+  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }, options?: ShotOptions): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string; taken: Taken; ocrLines: OcrLine[] | undefined; ocrError: string | undefined }> {
     const seen = await visible(), { hwnd } = seen.open;
     const file = join(tmpdir(), `evolution-cu-desktop-${process.pid}-${++shots}.png`);
     try {
-      const shot = await call('shot', { hwnd, file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
-      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), also: changes(seen) + others(seen) };
+      // A zoomed part is taken from the original pixels at their own size, so it stays sharp: no cap there.
+      const shot = await call('shot', { hwnd, file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0, ...shotOptions(options ?? {}) }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
+      const width = Number(shot.width), height = Number(shot.height), clientWidth = Number(shot.clientWidth);
+      const lines = Array.isArray(shot.ocr) ? (shot.ocr as OcrLine[]).map(line => ({ text: String(line.text ?? ''), cx: Number(line.cx), cy: Number(line.cy) })) : undefined;
+      return {
+        data: readFileSync(file), width, height, clientWidth, also: changes(seen) + others(seen),
+        taken: { width, height, fullWidth: clientWidth, fullHeight: Number(shot.clientHeight), unstable: shot.unstable === true },
+        ocrLines: shot.ocrError ? [] : lines, ocrError: typeof shot.ocrError === 'string' ? shot.ocrError : undefined,
+      };
     } finally { rmSync(file, { force: true }); }
   }
-  async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
-    const taken = await picture(undefined, mark);
+  /** `识别到的文字：` is appended when text was read; the original's size is said when the picture was capped. */
+  async function shot(said = '', mark?: { x: number; y: number }, options?: ShotOptions): Promise<DesktopResult> {
+    const taken = await picture(undefined, mark, options);
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     view = { scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height };
-    return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+    const asked = options?.ocr === true;
+    const ocr = asked ? { lines: taken.ocrLines ?? [], ...(taken.ocrError ? { error: taken.ocrError } : {}) } : undefined;
+    return { text: `${said}${current().app} 的截图附在结果里（${shotCaption(taken.width, taken.height, taken.taken.fullWidth, taken.taken.fullHeight)}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${shotNotes(taken.taken, ocr)}${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
   /** After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. */
   async function after(done: string, clicked?: { x: number; y: number }): Promise<DesktopResult> {
@@ -264,7 +275,7 @@ export function createDesktop(deps: {
     stop: () => watch.stop(),
     review: input => watch.review(input),
     open: input => open(input.app),
-    shot: () => shot(),
+    shot: input => shot('', undefined, input),
     click: async input => {
       const at = onWindow(input.x, input.y);
       await call('click', { hwnd: current().hwnd, ...at, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
@@ -332,4 +343,6 @@ export interface DesktopInput extends SnapshotInput {
   seconds?: number; every?: number; from?: number; to?: number; at?: number; pause?: boolean;
   /** For input actions: go ahead although the user touched mouse or keyboard since the agent's last step; the result then says so. */
   insist?: boolean;
+  /** For `shot`: the picture at the window's own pixels instead of capped at 1920×1080, a light grid drawn every 200 px, and the text on it read. */
+  fullRes?: boolean; grid?: boolean; ocr?: boolean;
 }

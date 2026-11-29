@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { desktopKey, dragged, holdMs, IMAGE_EDGE, largest, NOTCHES, pressed, VK, windowsNamed, ZOOM_GROW, type DesktopInput, type Listed } from './desktop.ts';
 import type { DesktopDriver } from './driver.ts';
 import { createRecording } from './recording.ts';
+import { shotCaption, shotNotes, shotOptions, type OcrLine, type ShotOptions } from './polish.ts';
 import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs } from './snapshot.ts';
 import { createTakeover } from './takeover.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
@@ -49,18 +50,27 @@ export function createScreen(deps: {
     const local = { x: Math.round(x * view.scale), y: Math.round(y * view.scale) };
     return { x: local.x + view.left, y: local.y + view.top, local };
   }
-  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }) {
+  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }, options?: ShotOptions) {
     const file = join(tmpdir(), `evolution-cu-screen-${process.pid}-${++shots}.png`);
     try {
-      const shot = await hands('screen', { file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
-      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), left: Number(shot.left ?? 0), top: Number(shot.top ?? 0) };
+      // A zoomed part is taken from the screen's own pixels, so it stays sharp: no cap there.
+      const shot = await hands('screen', { file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0, ...shotOptions(options ?? {}) }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
+      const width = Number(shot.width), height = Number(shot.height), clientWidth = Number(shot.clientWidth);
+      const lines = Array.isArray(shot.ocr) ? (shot.ocr as OcrLine[]).map(line => ({ text: String(line.text ?? ''), cx: Number(line.cx), cy: Number(line.cy) })) : undefined;
+      return {
+        data: readFileSync(file), width, height, clientWidth, left: Number(shot.left ?? 0), top: Number(shot.top ?? 0),
+        taken: { width, height, fullWidth: clientWidth, fullHeight: Number(shot.clientHeight), unstable: shot.unstable === true },
+        ocrLines: shot.ocrError ? [] : lines, ocrError: typeof shot.ocrError === 'string' ? shot.ocrError : undefined,
+      };
     } finally { rmSync(file, { force: true }); }
   }
-  async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
-    const taken = await picture(undefined, mark);
+  async function shot(said = '', mark?: { x: number; y: number }, options?: ShotOptions): Promise<DesktopResult> {
+    const taken = await picture(undefined, mark, options);
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     view = { scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height, left: taken.left, top: taken.top };
-    return { text: `${said}整个屏幕的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。`, image: { data: taken.data, mediaType: 'image/png' } };
+    const asked = options?.ocr === true;
+    const ocr = asked ? { lines: taken.ocrLines ?? [], ...(taken.ocrError ? { error: taken.ocrError } : {}) } : undefined;
+    return { text: `${said}整个屏幕的截图附在结果里（${shotCaption(taken.width, taken.height, taken.taken.fullWidth, taken.taken.fullHeight)}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${shotNotes(taken.taken, ocr)}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
   async function after(done: string, clicked?: { x: number; y: number }): Promise<DesktopResult> {
     await pause(settleMs);
@@ -125,7 +135,7 @@ export function createScreen(deps: {
     stop: () => watch.stop(),
     review: input => watch.review(input),
     open: input => open(input.app),
-    shot: () => shot(),
+    shot: input => shot('', undefined, input),
     click: async input => {
       const at = onScreen(input.x, input.y);
       await hands('rclick', { x: at.x, y: at.y, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
