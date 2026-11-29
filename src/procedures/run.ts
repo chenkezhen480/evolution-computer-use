@@ -1,10 +1,11 @@
 import { errorText } from '../shared/faults.ts';
 import { describeAnchor, type Row } from '../browser/page.ts';
 import { STOPPED } from '../desktop/turns.ts';
+import { anchorText, type UiaAnchor } from '../desktop/ref.ts';
 import type { ProcedureLibrary } from './library.ts';
 import type { DesktopInput, DesktopResult } from '../desktop/desktop.ts';
 import type { RunEventDetail, RunEventName } from './runlog.ts';
-import { GATED_APPS, isOpenTooSoon, isWebAddress, labelIndex, procedurePath, substitute, WEB_ONLY, type Anchor, type Condition, type DesktopStep, type ExtractSpec, type Procedure, type Step, type Target, type WaitFor } from './format.ts';
+import { GATED_APPS, isOpenTooSoon, isWebAddress, labelIndex, procedurePath, substitute, WEB_ONLY, type Anchor, type Condition, type DesktopStep, type ElementRef, type ExtractSpec, type Procedure, type Step, type Target, type WaitFor } from './format.ts';
 
 /** What replaying needs from a page; the browser's `Page` is one. */
 export interface Driver {
@@ -103,13 +104,26 @@ function emptyRows(spec: ExtractSpec, rows: Row[]): string | undefined {
 }
 
 const at = (point: { x?: number; y?: number }) => point.x === undefined ? '' : `（${point.x}, ${point.y}）`;
+type RefLike = { ref?: string; snapshot?: string; anchor?: UiaAnchor };
+const asRef = (body: object): RefLike => body as RefLike;
+/** A desktop element by ref or anchor, as the run's lines and failures name it. */
+export function describeRef(body: object): string {
+  const ref = asRef(body);
+  if (ref.anchor !== undefined) return anchorText(ref.anchor);
+  return `ref ${ref.ref}${ref.snapshot ? `（快照 ${ref.snapshot}）` : '（最新快照）'}`;
+}
+const byRef = (body: object) => { const ref = asRef(body); return ref.ref !== undefined || ref.anchor !== undefined; };
 export function describeStep(step: Step | DesktopStep): string {
   if ('open' in step) return `打开 ${step.open}`;
-  if ('click' in step) return 'x' in step.click ? `点${at(step.click)}` : `点 ${describeAnchor(step.click)}`;
-  if ('type' in step) return 'into' in step.type ? `在 ${describeAnchor(step.type.into)} 输入` : `输入${at(step.type)}`;
-  if ('drag' in step) return `从${at(step.drag)}拖到${at({ x: step.drag.x2, y: step.drag.y2 })}`;
-  if ('press' in step) return `按 ${step.press}`;
-  if ('scroll' in step) return `往 ${step.scroll.direction} 滚${at(step.scroll)}`;
+  if ('click' in step) {
+    if ('x' in step.click) return `点${at(step.click)}`;
+    return `点 ${byRef(step.click) ? describeRef(step.click) : describeAnchor(step.click as Anchor)}`;
+  }
+  if ('type' in step) return 'into' in step.type ? `在 ${describeAnchor(step.type.into)} 输入` : byRef(step.type) ? `在 ${describeRef(step.type)} 输入` : `输入${at(step.type)}`;
+  if ('drag' in step) return byRef(step.drag) ? `从 ${describeRef(step.drag)} 拖到${at({ x: step.drag.x2, y: step.drag.y2 })}` : `从${at(step.drag)}拖到${at({ x: step.drag.x2, y: step.drag.y2 })}`;
+  if ('press' in step) return `按 ${step.press}${byRef(step) ? `（在 ${describeRef(step)} 上）` : ''}`;
+  if ('scroll' in step) return `往 ${step.scroll.direction} 滚${byRef(step.scroll) ? `（在 ${describeRef(step.scroll)} 上）` : at(step.scroll)}`;
+  if ('snapshot' in step) return `列出界面元素${step.snapshot.target?.title ? `（窗口「${step.snapshot.target.title}」）` : ''}`;
   if ('wait' in step) return 'seconds' in step.wait && !('text' in step.wait || 'url' in step.wait || 'anchor' in step.wait) ? `等 ${step.wait.seconds} 秒` : `等 ${describeCondition(step.wait as Condition)}`;
   if ('check' in step) return `确认 ${describeCondition(step.check)}`;
   if ('extract' in step) return `提取 ${describeAnchor(step.extract.list)}`;
@@ -127,7 +141,7 @@ function failureOf(error: unknown): { error: string; reason: Reason } {
   const text = errorText(error);
   const reason: Reason = text.startsWith(STOPPED) ? 'USER_TOOK_OVER'
     : text.includes('投递失败：') ? 'DELIVERY_FALLBACK'
-    : /^页面上找不到 /.test(text) ? 'ELEMENT_NOT_FOUND'
+    : /^页面上找不到 /.test(text) || /^找不到匹配的元素：/.test(text) ? 'ELEMENT_NOT_FOUND'
     : text.includes('对应的元素已经不在页面上了') ? 'STALE_REF'
     : /^等了 /.test(text) || text.includes('超过十秒没有结束') ? 'TIMEOUT'
     : 'ERROR';
@@ -143,7 +157,7 @@ export function gateReason(procedure: Procedure, step: Step | DesktopStep, args:
   if (!('outward' in step) || step.outward !== true) return undefined;
   const targets = [
     ...procedure.steps.flatMap(item => 'open' in item ? [item.open] : []),
-    ...('click' in step && !('x' in step.click) ? [step.click.name, step.click.text] : []),
+    ...('click' in step && !('x' in step.click) ? ['anchor' in step.click ? [asRef(step.click).anchor?.name] : [(step.click as Anchor).name, (step.click as Anchor).text]] : []),
     ...('type' in step && 'into' in step.type ? [step.type.into.name, step.type.into.text] : []),
   ].filter((item): item is string => typeof item === 'string');
   const hit = targets.find(target => { const text = substitute(target, args).toLowerCase(); return GATED_APPS.some(word => text.includes(word)); });
@@ -201,8 +215,9 @@ function desktopInput(step: Exclude<DesktopStep, { wait: unknown }>, args: Args)
   if ('click' in step) return { action: 'click', ...step.click };
   if ('drag' in step) return { action: 'drag', ...step.drag };
   if ('type' in step) return { action: 'type', ...step.type, text: substitute(step.type.text, args) };
-  if ('press' in step) return { action: 'press', key: step.press, ...(step.hold === undefined ? {} : { hold: step.hold }) };
-  return { action: 'scroll', ...step.scroll };
+  if ('press' in step) return { action: 'press', key: substitute(step.press, args), ...(step.hold === undefined ? {} : { hold: step.hold }), ...(step.ref === undefined ? {} : { ref: step.ref }), ...(step.snapshot === undefined ? {} : { snapshot: step.snapshot }), ...(step.anchor === undefined ? {} : { anchor: step.anchor }) };
+  if ('scroll' in step) return { action: 'scroll', ...step.scroll };
+  return { action: 'snapshot', ...step.snapshot };
 }
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
   const timer = setTimeout(resolve, ms);

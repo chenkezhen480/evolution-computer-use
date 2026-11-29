@@ -159,6 +159,29 @@ test('confirm says why a person must say yes; a routine, which nobody can answer
   refused(() => page([{ open: 'https://e.com/', confirm: 'x' }], { onAlarm: true }), /^onAlarm：例行自动跑的操作不能有要人批准/);
 });
 
+test('a desktop step names its element by ref or anchor (one of them, never with x、y), a snapshot step names a window and its limits; each is checked where it is written', () => {
+  const first = (steps: object[]) => desktop(steps).steps[0];
+  assert.deepEqual(first([{ click: { ref: ' 5 ', snapshot: 'S3' } }]), { click: { ref: '#5', snapshot: 's3' } }, 'a ref with or without #, a snapshot in any case');
+  assert.deepEqual(first([{ click: { anchor: { role: 'Button', name: ' 保存 ', nth: 1 } } }]), { click: { anchor: { role: 'Button', name: '保存', nth: 1 } } }, 'an anchor trimmed, nth from 0');
+  assert.deepEqual(first([{ type: { anchor: { automationId: 'Search' }, text: '天气' } }]), { type: { anchor: { automationId: 'Search' }, text: '天气' } });
+  assert.deepEqual(first([{ press: 'Enter', ref: '#2', snapshot: 's1' }]), { press: 'Enter', ref: '#2', snapshot: 's1' }, 'press carries its element at the step level');
+  assert.deepEqual(first([{ snapshot: {} }]), { snapshot: {} }, 'the window in front, default limits');
+  assert.deepEqual(first([{ snapshot: { target: { title: '记事本' }, budget: 200, maxNodes: 5000, timeoutMs: 2000 } }]), { snapshot: { target: { title: '记事本' }, budget: 200, maxNodes: 5000, timeoutMs: 2000 } });
+  assert.deepEqual(first([{ snapshot: { target: { pid: 12, hwnd: 34 } } }]), { snapshot: { target: { pid: 12, hwnd: 34 } } });
+  refused(() => desktop([{ click: { ref: '5', anchor: { name: '保存' } } }]), /^steps\[0\]\.click：ref 和 anchor 只写一个$/);
+  refused(() => desktop([{ click: { ref: '#5', x: 1, y: 2 } }]), /^steps\[0\]\.click：元素要么写 x、y，要么写 ref 或 anchor，别混着写$/);
+  refused(() => desktop([{ click: { anchor: { nth: 1 } } }]), /^steps\[0\]\.click\.anchor：anchor 至少写一项/);
+  refused(() => desktop([{ click: { anchor: '保存' } }]), /^steps\[0\]\.click\.anchor：应该是一个对象/);
+  refused(() => desktop([{ click: { anchor: { name: '保存', extra: 1 } } }]), /^steps\[0\]\.click\.anchor：不认识 extra/);
+  refused(() => desktop([{ click: { anchor: { name: '保存', nth: -1 } } }]), /^steps\[0\]\.click\.anchor\.nth：nth 要是 0 起的整数/);
+  refused(() => desktop([{ click: { ref: 'five' } }]), /^steps\[0\]\.click\.ref：ref 要写成 "#编号"/);
+  refused(() => desktop([{ click: { ref: '#5', snapshot: 'nope' } }]), /^steps\[0\]\.click\.snapshot：snapshot 要写成 "s编号"/);
+  refused(() => desktop([{ snapshot: { target: {} } }]), /^steps\[0\]\.snapshot\.target：target 里写 pid、hwnd、title、exe 中的至少一项/);
+  refused(() => desktop([{ snapshot: { target: { hwnd: 'a' } } }]), /^steps\[0\]\.snapshot\.target\.hwnd：应该是整数/);
+  refused(() => desktop([{ snapshot: { budget: 0 } }]), /^steps\[0\]\.snapshot\.budget：应该是正整数/);
+  refused(() => desktop([{ snapshot: { zoom: true } }]), /^steps\[0\]\.snapshot：不认识 zoom/);
+});
+
 test('the gated apps are a fixed list, and a retry on an outward step is pointed out when it is saved', () => {
   assert.ok(GATED_APPS.includes('wechat') && GATED_APPS.includes('支付') && GATED_APPS.includes('submit'));
   const outward = page([{ open: 'https://message.bilibili.com/' }, { click: { role: 'button', name: '发送' }, outward: true, retry: { times: 2 } }]);

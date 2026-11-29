@@ -49,19 +49,22 @@ export function createTurns<I extends { action: string }>(deps: {
     act(input: I): Promise<DesktopResult> {
       const work = deps.run[input.action];
       if (!work) return Promise.reject(new Error(`不认识的 action：${input.action}，可用：${Object.keys(deps.run).join('、')}`));
+      // An anchor is a ref spelled the interface's way ({role, name, …} instead of #编号); the actions themselves need only know `ref`.
+      const refLike = input as I & { ref?: unknown; anchor?: unknown };
+      const effective = refLike.anchor !== undefined && refLike.ref === undefined ? { ...input, ref: refLike.anchor } : input;
       const touches = input.action !== 'review';
       const done = queue.then(async () => {
         if (touches && halted) throw new Error(STOPPED);
         const what = INPUTS[input.action];
         // The agent's own input may have paused or started it, so a pause made for the agent is no longer taken for granted.
         if (what) { deps.acted?.(what); deps.recording.touched(); }
-        if (!touches) return work(input);
+        if (!touches) return work(effective);
         const before = stops;
         busy++;
         try {
           await deps.sign(true);
           // Input goes through the takeover watch, which may refuse it; a refusal is the agent's to hear, not the user's stop.
-          const result = what && deps.takeover ? await deps.takeover.around(input, () => work(input)) : await work(input);
+          const result = what && deps.takeover ? await deps.takeover.around(effective, () => work(effective)) : await work(effective);
           if (stops !== before) throw new Error(STOPPED);
           await deps.sign(true);
           return result;

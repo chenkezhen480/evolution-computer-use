@@ -7,10 +7,10 @@ import test from 'node:test';
 import { createDesktop } from '../src/desktop/desktop.ts';
 import { createScreen } from '../src/desktop/screen.ts';
 import {
-  center, chooseSnapshot, coarse, DELIVERY_LINES, deliveryFallback, guard, MOVED_LINE, parseRef, parseSnapshotId, readInvoke, readResolve,
+  anchorText, center, chooseSnapshot, coarse, DELIVERY_LINES, deliveryFallback, findAnchored, guard, MOVED_LINE, parseAnchor, parseRef, parseSnapshotId, readInvoke, readResolve,
   refTag, refText, RefError, resolveElement, staleRefText, type Element, type Kept,
 } from '../src/desktop/ref.ts';
-import type { SnapshotWindow } from '../src/desktop/snapshot.ts';
+import { parseSnapshot, type SnapshotWindow } from '../src/desktop/snapshot.ts';
 
 type Args = Record<string, unknown>;
 const WECHAT: SnapshotWindow = { hwnd: 67996, pid: 14568, exe: 'Weixin', title: '微信', minimized: false, width: 1750, height: 1400 };
@@ -228,6 +228,41 @@ test('desktop scroll and drag by ref: at the element\'s present place, with no p
   await desktop.act({ action: 'drag', ref: '#7', snapshot: 's4', x2: 100, y2: 200 });
   assert.deepEqual(s.of('drag'), [['drag', { hwnd: WECHAT.hwnd, x: 440, y: 60, x2: Math.round(100 * 1750 / 1280), y2: Math.round(200 * 1400 / 1024), right: false, hold: 0 }]]);
   await assert.rejects(desk(fake([WECHAT]).driver).act({ action: 'drag', ref: '#7', snapshot: 's4', x2: 1, y2: 1 }), /还没看过这个窗口：先 desktop shot/);
+});
+
+const ANCHORED = [
+  { n: 3, role: 'Button', name: '取消', rect: { x: 10, y: 10, w: 60, h: 20 }, actions: 'Invoke' },
+  { n: 5, role: 'Button', name: '保存', rect: { x: 400, y: 48, w: 80, h: 24 }, actions: 'Invoke' },
+  { n: 6, role: 'button', name: ' 保存 ', rect: { x: 1, y: 1, w: 1, h: 1 }, actions: 'Invoke', automationId: 'SaveButton' },
+];
+const FRESH = { snapshot: 's9', hwnd: WECHAT.hwnd, pid: WECHAT.pid, title: '微信', rect: { x: 100, y: 50, w: 1750, h: 1400 }, scanned: 12, truncated: false, elements: ANCHORED };
+
+test('an anchor is checked before anything is looked up: trimmed, at least one of role/name/automationId, nth a whole 0-based number; as text it reads like a snapshot line', () => {
+  assert.deepEqual(parseAnchor({ role: ' Button ', name: ' ', nth: 2 }), { nth: 2, role: 'Button' });
+  assert.deepEqual(parseAnchor({ automationId: 'Save' }), { nth: 0, automationId: 'Save' });
+  assert.equal(anchorText({ role: 'Button', name: '保存', nth: 1 }), 'role "Button" name "保存" 第 2 个');
+  for (const bad of [{}, { name: '  ' }, { name: 5 }, { name: 'a', nth: -1 }, { name: 'a', nth: 1.5 }]) assert.throws(() => parseAnchor(bad as never));
+  assert.equal(findAnchored(parseSnapshot(FRESH), { name: '保存' }), 5, 'the first exact match, surrounding space forgiven');
+  assert.equal(findAnchored(parseSnapshot(FRESH), { role: 'BUTTON', name: '保存', nth: 1 }), 6, 'role is not case-sensitive; nth picks among the matches');
+  assert.equal(findAnchored(parseSnapshot(FRESH), { automationId: 'SaveButton' }), 6);
+  assert.throws(() => findAnchored(parseSnapshot(FRESH), { name: '不存在' }), refused('NO_MATCH', /^找不到匹配的元素：name "不存在"（在「微信」的快照 s9 里找的，共 3 个元素）$/));
+  assert.throws(() => findAnchored(parseSnapshot(FRESH), { name: '保存', nth: 2 }), refused('NO_MATCH', /^找不到匹配的元素：name "保存" 第 3 个（在「微信」的快照 s9 里找的，共 3 个元素，匹配 2 个，没有第 3 个）$/));
+});
+
+test('desktop click by anchor (the tool\'s anchor param, turned into ref): a snapshot is taken now of the window, the element found by its fields and then used like a ref; nothing matching is NO_MATCH with nothing done', async () => {
+  const s = fake([TERMINAL, WECHAT], { snapshot: () => FRESH });
+  const desktop = desk(s.driver);
+  const result = await desktop.act({ action: 'click', anchor: { role: 'button', name: '保存' }, target: { title: '微信' } });
+  assert.deepEqual(s.of('snapshot').map(([, args]) => args), [{ hwnd: WECHAT.hwnd, budget: 500, maxNodes: 10000, timeoutMs: 1000 }], 'a fresh snapshot of the chosen window, default limits');
+  assert.deepEqual(s.of('resolve'), [['resolve', { snapshot: 's9', n: 5, timeoutMs: 1000 }]]);
+  assert.deepEqual(s.of('snapshotRegistry'), [], 'nothing is looked up in the registry');
+  assert.equal(result.ref, '#5@s9');
+  assert.match(result.text, /ref #5（Button "保存"，快照 s9）/);
+  await desktop.act({ action: 'click', anchor: { automationId: 'SaveButton' }, target: { title: '微信' } });
+  assert.deepEqual(s.of('resolve')[1], ['resolve', { snapshot: 's9', n: 6, timeoutMs: 1000 }]);
+  const before = s.ops().length;
+  await assert.rejects(desktop.act({ action: 'click', anchor: { name: '不存在' }, target: { title: '微信' } }), refused('NO_MATCH', /^找不到匹配的元素：name "不存在"/));
+  assert.deepEqual(s.ops().slice(before).filter(op => op !== 'shot' && op !== 'takeoverStatus'), ['windows', 'snapshot'], 'the lookup failed closed: no resolve, no invoke, no click');
 });
 
 test('resolveElement: the shared first half, told apart by who keeps the registry and who lists windows', async () => {

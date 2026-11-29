@@ -6,7 +6,7 @@ import { isRunning } from './processes.ts';
 import { createRecording } from './recording.ts';
 import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs, type SnapshotInput, type SnapshotWindow } from './snapshot.ts';
 import { createTakeover } from './takeover.ts';
-import { center, coarse, deliveryFallback, guard, INVOKE_MS, readInvoke, refTag, refText, resolveElement, type Click, type Element, type Level } from './ref.ts';
+import { center, coarse, deliveryFallback, guard, INVOKE_MS, readInvoke, refTag, refText, resolveElement, type Click, type Element, type Level, type UiaAnchor } from './ref.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { watching } from './watching.ts';
 
@@ -405,6 +405,8 @@ export interface DesktopInput extends SnapshotInput {
   insist?: boolean;
   /** For `click`, `drag`, `type`, `press` and `scroll`: the `#编号` of a snapshot element to act on, in place of x、y. */
   ref?: string;
+  /** The same by a semantic anchor {role, name, automationId, nth}: the element is found again in a fresh snapshot when the action runs. Normalized into `ref` before any action sees it. */
+  anchor?: UiaAnchor;
   /** The snapshot the ref was listed in; without it the newest one of the target window. */
   snapshot?: string;
 }

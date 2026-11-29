@@ -3,10 +3,10 @@
  * what the helper says about the element now, and how the action reached the application. Pure logic here; the
  * delivery itself (UIA pattern, posted message, real mouse) lives in desktop.ts and screen.ts.
  */
-import { findSnapshotWindow, type SnapshotTarget, type SnapshotWindow } from './snapshot.ts';
+import { findSnapshotWindow, parseSnapshot, snapshotArgs, type SnapshotData, type SnapshotTarget, type SnapshotWindow } from './snapshot.ts';
 
 /** Why a ref was refused. The reason's name leads the message, so the text alone tells a reader (the agent, a replay) which it was. */
-export type RefReason = 'STALE_SNAPSHOT' | 'STALE_REF' | 'DELIVERY_FALLBACK' | 'PASSWORD' | 'DISABLED' | 'OFFSCREEN';
+export type RefReason = 'STALE_SNAPSHOT' | 'STALE_REF' | 'NO_MATCH' | 'DELIVERY_FALLBACK' | 'PASSWORD' | 'DISABLED' | 'OFFSCREEN';
 /** What the result of a ref action says about delivery, for whoever reads results after the agent: a pattern or a posted message (the user's input untouched), or the real mouse. */
 export type Delivery = 'background' | 'foreground';
 /** The finer level, which the result's text names: a UI Automation pattern, a posted message, or real input. */
@@ -14,8 +14,14 @@ export type Level = 'uia' | 'postmessage' | 'sendinput';
 
 export interface Rect { x: number; y: number; w: number; h: number }
 export interface Kept { id: string; hwnd: number; pid?: number; title?: string; elements?: number; createdAt?: string }
-/** The ref part of a desktop input: `ref` alone, or with the snapshot it was listed in, and the window it belongs to. */
-export interface RefInput { ref?: string; snapshot?: string; target?: SnapshotTarget }
+/**
+ * A semantic anchor: the element as the interface describes it (role, name, automationId, all exact after trimming, role without
+ * case; `nth` picks among several matches, from 0). Found again in a fresh snapshot when the action runs, so a stored procedure
+ * survives a window that moved or a list that grew; nothing that matches fails closed with `NO_MATCH`.
+ */
+export interface UiaAnchor { role?: string; name?: string; automationId?: string; nth?: number }
+/** The ref part of a desktop input: `ref` alone (a `#编号`, or an anchor), or with the snapshot it was listed in, and the window it belongs to. */
+export interface RefInput { ref?: string | UiaAnchor; snapshot?: string; target?: SnapshotTarget }
 /** A snapshot element as it is now. `rect` is in the window's client area (the snapshot's and the background screenshot's pixels); `origin` places that area on the screen. */
 export interface Element {
   snapshot: string;
@@ -71,6 +77,44 @@ export function parseSnapshotId(snapshot: string): string {
 /** The newest kept snapshot of that window; the registry lists oldest first. */
 export function newestSnapshot(kept: Kept[], hwnd: number): Kept | undefined {
   return kept.filter(entry => entry.hwnd === hwnd).at(-1);
+}
+
+export function isAnchor(ref: unknown): ref is UiaAnchor {
+  return typeof ref === 'object' && ref !== null && !Array.isArray(ref);
+}
+
+/** An anchor as the helpers and the tests see it: every field trimmed, nothing but strings and a whole `nth`, and at least one thing to look for. */
+export function parseAnchor(ref: UiaAnchor): Required<Pick<UiaAnchor, 'nth'>> & UiaAnchor {
+  const out: UiaAnchor & { nth: number } = { nth: 0 };
+  for (const key of ['role', 'name', 'automationId'] as const) {
+    const value = ref[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'string') throw new Error(`锚点的 ${key} 要写成文字`);
+    if (value.trim()) out[key] = value.trim();
+  }
+  if (!out.role && !out.name && !out.automationId) throw new Error('锚点至少写一项：role（角色，比如 Button）、name（名字，和 snapshot 里引号里的一字不差）、automationId');
+  if (ref.nth !== undefined && (!Number.isSafeInteger(ref.nth) || ref.nth < 0)) throw new Error('锚点的 nth 要是 0 起的整数');
+  if (ref.nth !== undefined) out.nth = ref.nth;
+  return out;
+}
+
+export const anchorText = (anchor: UiaAnchor): string => [
+  anchor.role === undefined ? undefined : `role "${anchor.role}"`,
+  anchor.name === undefined ? undefined : `name "${anchor.name}"`,
+  anchor.automationId === undefined ? undefined : `automationId "${anchor.automationId}"`,
+].filter(Boolean).join(' ') + (anchor.nth ? ` 第 ${anchor.nth + 1} 个` : '');
+
+/** The `#编号` of the anchor's element in a snapshot just taken: every field given must match; nothing does fails closed. */
+export function findAnchored(data: SnapshotData, anchor: UiaAnchor): number {
+  const want = parseAnchor(anchor);
+  const same = (element: { role: string; name: string; automationId?: string | null }) =>
+    (want.role === undefined || element.role.toLowerCase() === want.role.toLowerCase())
+    && (want.name === undefined || element.name.trim() === want.name)
+    && (want.automationId === undefined || (element.automationId ?? '').trim() === want.automationId);
+  const hits = data.elements.filter(same);
+  const hit = hits[want.nth];
+  if (!hit) throw new RefError('NO_MATCH', `找不到匹配的元素：${anchorText(want)}（在「${data.title}」的快照 ${data.snapshot} 里找的，共 ${data.elements.length} 个元素${hits.length ? `，匹配 ${hits.length} 个，没有第 ${want.nth + 1} 个` : ''}）`);
+  return hit.n;
 }
 
 /** Which snapshot a ref means: the one given, else the newest of that window, else nothing to look the number up in at all. */
@@ -166,15 +210,27 @@ export interface RefOps {
  * A snapshot given explicitly needs no window: the helper knows which one it belongs to.
  */
 export async function resolveElement(ops: RefOps, input: RefInput, current?: { hwnd: number }): Promise<{ element: Element; window: SnapshotWindow | undefined }> {
-  const n = parseRef(input.ref ?? '');
   const listed = await ops.windows();
-  let snapshot: string;
-  if (input.snapshot !== undefined) snapshot = parseSnapshotId(input.snapshot);
-  else {
+  const pick = () => {
     const target = input.target ?? (current && listed.windows.some(entry => entry.hwnd === current.hwnd) ? { hwnd: current.hwnd } : undefined);
-    const chosen = findSnapshotWindow(listed.windows, listed.foreground, target);
-    const registry = await ops.call('snapshotRegistry');
-    snapshot = chooseSnapshot(undefined, (registry.snapshots as Kept[] | undefined) ?? [], chosen.hwnd, chosen.title);
+    return findSnapshotWindow(listed.windows, listed.foreground, target);
+  };
+  let snapshot: string, n: number;
+  if (isAnchor(input.ref)) {
+    // An anchor names the element the way the interface does: a snapshot is taken now and the number read off it.
+    const anchor = parseAnchor(input.ref);
+    const chosen = pick();
+    const data = parseSnapshot(await ops.call('snapshot', { hwnd: chosen.hwnd, ...snapshotArgs({}) }));
+    n = findAnchored(data, anchor);
+    snapshot = data.snapshot;
+  } else {
+    n = parseRef(input.ref ?? '');
+    if (input.snapshot !== undefined) snapshot = parseSnapshotId(input.snapshot);
+    else {
+      const chosen = pick();
+      const registry = await ops.call('snapshotRegistry');
+      snapshot = chooseSnapshot(undefined, (registry.snapshots as Kept[] | undefined) ?? [], chosen.hwnd, chosen.title);
+    }
   }
   const hit = await ops.call('resolve', { snapshot, n, timeoutMs: RESOLVE_MS }).catch((error: unknown) => {
     if (/STALE_SNAPSHOT/.test(error instanceof Error ? error.message : String(error))) throw staleSnapshot(error, snapshot);

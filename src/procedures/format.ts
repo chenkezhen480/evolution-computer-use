@@ -1,5 +1,7 @@
 import { PAGE_KEYS } from '../browser/page.ts';
 import { desktopKey, holdMs } from '../desktop/desktop.ts';
+import { type UiaAnchor } from '../desktop/ref.ts';
+import { type SnapshotInput, type SnapshotTarget } from '../desktop/snapshot.ts';
 
 /** Finds an element by what a person sees: its role and name, text it shows, or a CSS selector; `nth` picks among several. */
 export interface Anchor { role?: string; name?: string; text?: string; css?: string; nth?: number }
@@ -39,14 +41,22 @@ export interface MessageMap {
 /** A pixel on the screenshot `desktop` gives of the current window (long edge about 1280), so it follows the window's size. */
 export interface Point { x: number; y: number }
 export type Direction = 'up' | 'down' | 'left' | 'right';
+/**
+ * How a desktop step finds its element instead of by picture pixels: `ref` is a `#编号` of a `snapshot` step before it (with the
+ * snapshot it was listed in, else the newest one of that window); `anchor` is the element as the interface names it, found again in a
+ * snapshot taken when the step runs. Never both, and never mixed with x、y.
+ */
+export interface ElementRef { ref?: string; snapshot?: string; anchor?: UiaAnchor }
+type DesktopTarget = Partial<Point> & ElementRef;
 /** Steps on the user's computer, the `desktop` actions written down: nothing to read there, only pictures. */
 type DesktopAction =
   | { open: string }
-  | { click: Point & { double?: boolean; right?: boolean; hold?: number }; outward?: boolean }
-  | { drag: Point & { x2: number; y2: number; right?: boolean; hold?: number }; outward?: boolean }
-  | { type: { text: string } & Partial<Point>; outward?: boolean }
-  | { press: string; hold?: number; outward?: boolean }
-  | { scroll: { direction: Direction } & Partial<Point> }
+  | { click: DesktopTarget & { double?: boolean; right?: boolean; hold?: number }; outward?: boolean }
+  | { drag: DesktopTarget & { x2: number; y2: number; right?: boolean; hold?: number }; outward?: boolean }
+  | { type: { text: string } & DesktopTarget; outward?: boolean }
+  | ({ press: string; hold?: number } & ElementRef & { outward?: boolean })
+  | { scroll: { direction: Direction } & DesktopTarget }
+  | { snapshot: SnapshotInput }
   | { wait: { seconds: number } };
 export type DesktopStep = DesktopAction & ExecExtras;
 /** The keys of a step that say how it runs rather than what it does. */
@@ -237,7 +247,7 @@ function stepAction(input: Record<string, unknown>, path: string, known: Readonl
     }
   }
 }
-const DESKTOP_ACTIONS = ['open', 'click', 'drag', 'type', 'press', 'scroll', 'wait'] as const;
+const DESKTOP_ACTIONS = ['open', 'click', 'drag', 'type', 'press', 'scroll', 'snapshot', 'wait'] as const;
 const DIRECTIONS: Direction[] = ['up', 'down', 'left', 'right'];
 function coordinate(value: unknown, path: string): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 4000 ? value : fail(path, '应该是截图上的像素（0 到 4000 的数）');
@@ -253,48 +263,120 @@ function optionalPoint(input: Record<string, unknown>, path: string): Partial<Po
   if (input.x === undefined && input.y === undefined) return {};
   return { x: coordinate(input.x, `${path}.x`), y: coordinate(input.y, `${path}.y`) };
 }
+/** A semantic anchor as a stored step writes it: trimmed, at least one thing to look for, `nth` from 0. */
+function anchorOf(value: unknown, path: string): UiaAnchor {
+  const input = record(value, path);
+  only(input, ['role', 'name', 'automationId', 'nth'], path);
+  const out: UiaAnchor = {};
+  for (const key of ['role', 'name', 'automationId'] as const) {
+    if (input[key] === undefined) continue;
+    if (typeof input[key] !== 'string') fail(`${path}.${key}`, '要写成文字');
+    if (String(input[key]).trim()) out[key] = String(input[key]).trim();
+  }
+  if (out.role === undefined && out.name === undefined && out.automationId === undefined) fail(path, 'anchor 至少写一项：role（角色，比如 Button）、name（名字，和 snapshot 里引号里的一字不差）、automationId');
+  const nth: unknown = input.nth;
+  if (typeof nth === 'number' && Number.isSafeInteger(nth) && nth >= 0) out.nth = nth;
+  else if (nth !== undefined) fail(`${path}.nth`, 'nth 要是 0 起的整数');
+  return out;
+}
+/** Where the element is: x、y, or a ref (a `#编号` of a snapshot step, with the snapshot it was listed in), or an anchor. Never mixed. */
+function elementTarget(input: Record<string, unknown>, path: string): DesktopTarget {
+  const byRef = input.ref !== undefined || input.anchor !== undefined, byPoint = input.x !== undefined || input.y !== undefined;
+  if (byRef && byPoint) fail(path, '元素要么写 x、y，要么写 ref 或 anchor，别混着写');
+  if (!byRef) return optionalPoint(input, path);
+  if (input.ref !== undefined && input.anchor !== undefined) fail(path, 'ref 和 anchor 只写一个');
+  const out: ElementRef = {};
+  if (input.ref !== undefined) {
+    if (typeof input.ref !== 'string' || !/^#?\d+$/.test(input.ref.trim())) fail(`${path}.ref`, 'ref 要写成 "#编号"，比如 "#5"（snapshot 列出来的 [#5]）');
+    const ref = (input.ref as string).trim();
+    out.ref = ref.startsWith('#') ? ref : `#${ref}`;
+  }
+  if (input.snapshot !== undefined) {
+    if (typeof input.snapshot !== 'string' || !/^s\d+$/i.test(input.snapshot.trim())) fail(`${path}.snapshot`, 'snapshot 要写成 "s编号"，比如 s3（snapshot 结果第一行写着）');
+    out.snapshot = (input.snapshot as string).trim().toLowerCase();
+  }
+  if (input.anchor !== undefined) out.anchor = anchorOf(input.anchor, `${path}.anchor`);
+  return out;
+}
+/** A snapshot step's options: which window, and how much to list; all optional, as in the `desktop` action. */
+function snapshotInput(value: unknown, path: string): SnapshotInput {
+  const input = record(value, path);
+  only(input, ['target', 'budget', 'maxNodes', 'timeoutMs'], path);
+  const out: SnapshotInput & { target?: SnapshotTarget } = {};
+  if (input.target !== undefined) {
+    const target = record(input.target, `${path}.target`);
+    only(target, ['pid', 'hwnd', 'title', 'exe'], `${path}.target`);
+    if (!Object.keys(target).length) fail(`${path}.target`, 'target 里写 pid、hwnd、title、exe 中的至少一项，或者不写 target');
+    const picked: SnapshotTarget = {};
+    for (const key of ['pid', 'hwnd'] as const) {
+      const value: unknown = target[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value)) picked[key] = value;
+      else if (value !== undefined) fail(`${path}.target.${key}`, '应该是整数');
+    }
+    for (const key of ['title', 'exe'] as const) {
+      const value: unknown = target[key];
+      if (typeof value === 'string' && value) picked[key] = value;
+      else if (value !== undefined) fail(`${path}.target.${key}`, '要写成文字');
+    }
+    out.target = picked;
+  }
+  for (const key of ['budget', 'maxNodes', 'timeoutMs'] as const) {
+    const value: unknown = input[key];
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) out[key] = value;
+    else if (value !== undefined) fail(`${path}.${key}`, '应该是正整数');
+  }
+  return out;
+}
 /** A desktop step: its action, then how it runs, both checked; `labels` holds the labels of the steps before it. */
 function desktopStep(value: unknown, path: string, known: ReadonlySet<string>, labels: Set<string>, where: Computer): DesktopStep {
   const input = record(value, path);
   return { ...desktopAction(input, path, known), ...execExtras(input, path, where, known, labels) };
 }
 function desktopAction(input: Record<string, unknown>, path: string, known: ReadonlySet<string>): DesktopAction {
-  const actions = DESKTOP_ACTIONS.filter(action => action in input);
+  // `snapshot` is both an action (its value an object) and, as a string, the snapshot a press's ref was listed in.
+  const actions = DESKTOP_ACTIONS.filter(action => action in input && !(action === 'snapshot' && typeof input.snapshot === 'string' && 'press' in input));
   if (actions.length !== 1) return fail(path, `每一步只能有一个动作（${DESKTOP_ACTIONS.join('、')}）`);
   const action = actions[0]!;
   const canGoOut = action === 'click' || action === 'drag' || action === 'type' || action === 'press';
-  for (const key of Object.keys(input)) if (key !== action && !(canGoOut && key === 'outward') && !(action === 'press' && key === 'hold') && !(EXEC_KEYS as readonly string[]).includes(key)) fail(path, `${action} 这一步不认识 ${key}`);
+  const pressElement = (key: string) => action === 'press' && (key === 'ref' || key === 'snapshot' || key === 'anchor');
+  for (const key of Object.keys(input)) if (key !== action && !(canGoOut && key === 'outward') && !(action === 'press' && key === 'hold') && !pressElement(key) && !(EXEC_KEYS as readonly string[]).includes(key)) fail(path, `${action} 这一步不认识 ${key}`);
   const outward = flag(input.outward, `${path}.outward`), extra = outward === undefined ? {} : { outward };
   switch (action) {
     case 'open': return { open: text(input.open, `${path}.open`, 200, known) };
     case 'click': {
       const body = record(input.click, `${path}.click`);
-      only(body, ['x', 'y', 'double', 'right', 'hold'], `${path}.click`);
+      only(body, ['x', 'y', 'ref', 'snapshot', 'anchor', 'double', 'right', 'hold'], `${path}.click`);
       const double = flag(body.double, `${path}.click.double`), right = flag(body.right, `${path}.click.right`);
-      return { click: { x: coordinate(body.x, `${path}.click.x`), y: coordinate(body.y, `${path}.click.y`), ...(double ? { double } : {}), ...(right ? { right } : {}), ...held(body.hold, `${path}.click.hold`) }, ...extra };
+      return { click: { ...elementTarget(body, `${path}.click`), ...(double ? { double } : {}), ...(right ? { right } : {}), ...held(body.hold, `${path}.click.hold`) }, ...extra };
     }
     case 'drag': {
       const body = record(input.drag, `${path}.drag`);
-      only(body, ['x', 'y', 'x2', 'y2', 'right', 'hold'], `${path}.drag`);
+      only(body, ['x', 'y', 'ref', 'snapshot', 'anchor', 'x2', 'y2', 'right', 'hold'], `${path}.drag`);
       const right = flag(body.right, `${path}.drag.right`);
-      return { drag: { x: coordinate(body.x, `${path}.drag.x`), y: coordinate(body.y, `${path}.drag.y`), x2: coordinate(body.x2, `${path}.drag.x2`), y2: coordinate(body.y2, `${path}.drag.y2`), ...(right ? { right } : {}), ...held(body.hold, `${path}.drag.hold`) }, ...extra };
+      return { drag: { ...elementTarget(body, `${path}.drag`), x2: coordinate(body.x2, `${path}.drag.x2`), y2: coordinate(body.y2, `${path}.drag.y2`), ...(right ? { right } : {}), ...held(body.hold, `${path}.drag.hold`) }, ...extra };
     }
     case 'type': {
       const body = record(input.type, `${path}.type`);
-      only(body, ['text', 'x', 'y'], `${path}.type`);
-      return { type: { text: text(body.text, `${path}.type.text`, 2000, known), ...optionalPoint(body, `${path}.type`) }, ...extra };
+      only(body, ['text', 'x', 'y', 'ref', 'snapshot', 'anchor'], `${path}.type`);
+      return { type: { text: text(body.text, `${path}.type.text`, 2000, known), ...elementTarget(body, `${path}.type`) }, ...extra };
     }
     case 'press': {
       const key = text(input.press, `${path}.press`, 40);
       try { desktopKey(key); } catch (error) { fail(`${path}.press`, error instanceof Error ? error.message : String(error)); }
-      return { press: key, ...held(input.hold, `${path}.hold`), ...extra };
+      const target: ElementRef = {};
+      if (input.ref !== undefined || input.snapshot !== undefined || input.anchor !== undefined) {
+        if (input.ref !== undefined && input.anchor !== undefined) fail(path, 'ref 和 anchor 只写一个');
+        Object.assign(target, elementTarget({ ref: input.ref, snapshot: input.snapshot, anchor: input.anchor }, path));
+      }
+      return { press: key, ...held(input.hold, `${path}.hold`), ...target, ...extra };
     }
     case 'scroll': {
       const body = record(input.scroll, `${path}.scroll`);
-      only(body, ['direction', 'x', 'y'], `${path}.scroll`);
+      only(body, ['direction', 'x', 'y', 'ref', 'snapshot', 'anchor'], `${path}.scroll`);
       if (!DIRECTIONS.includes(body.direction as Direction)) fail(`${path}.scroll.direction`, `应该是 ${DIRECTIONS.join('、')}`);
-      return { scroll: { direction: body.direction as Direction, ...optionalPoint(body, `${path}.scroll`) } };
+      return { scroll: { direction: body.direction as Direction, ...elementTarget(body, `${path}.scroll`) } };
     }
+    case 'snapshot': return { snapshot: snapshotInput(input.snapshot, `${path}.snapshot`) };
     case 'wait': {
       const body = record(input.wait, `${path}.wait`);
       only(body, ['seconds'], `${path}.wait`);
