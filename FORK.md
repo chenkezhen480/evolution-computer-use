@@ -14,6 +14,7 @@
 | 4 | 执行语义：`retry{times,waitMs}`（非 outward）、`onError: stop|passInput|errorBranch`、`waitFor{text,title,idleMs,timeoutMs,pollMs}`、人审门 `confirm` + `procedure_run approve{runId,decision}`、运行日志 `<dataDir>\runs\<runId>.jsonl`、失败原因分类（STALE_REF / ELEMENT_NOT_FOUND / TIMEOUT / DELIVERY_FALLBACK / USER_TOOK_OVER / EMPTY_RESULT / ERROR） | dsh-desktop-exec | 4f2e553, a95f4b1 |
 | 5 | 观感：截图封顶 1920×1080（原图尺寸写在结果里，坐标按比例换算）、几何校验（截图前后窗口矩形比对，变了就重拍一次并提示）、`grid:true` 网格与坐标标注、`ocr:true` Windows.Media.Ocr zh-Hans（≤80 行，原图像素中心坐标）、`fullRes:true` 看原图；OCR 结果去掉汉字/假名/全角之间的空格（「工 作 台」→「工作台」，挨着字母数字的不动） | dsh-desktop-polish | 5d6ce41, a5b9c53 |
 | 集成 | 以上合并 | **dsh-desktop-integ** | a16ec0f, b398257, 3a7ed34, a5b9c53 |
+| 验收修正 | 快照/网格/OCR 坐标统一为截图像素（原按原图算，点不准）；往 DeepSeek Harness 自己的窗口打字/按键默认拒绝（`insist:true` 越过）；STALE_SNAPSHOT 文案去掉 PowerShell 包装重复；`procedure_run` 先给 `summary` 再给值、走分支后结尾说明哪步没做成、retry 事件带 `reason`、暂停文案说明 approve 不带 args、FORMAT_NOTE 写明 script 里用 `args.参数名` | dsh-desktop-integ | 180e2bb, 1f7f2fb, f8dd02f |
 
 工具面不变：仍是 15 个工具，只给 `desktop` 加了 action 与参数（snapshot / ref / anchor / target / insist / fullRes / grid / ocr），`procedure_run` 加 `approve`，存储过程多几个键。自进化规则不变（同名覆盖留旧版、空结果=失败、回退 ≤2、outward 不自动重试）。
 
@@ -22,7 +23,7 @@
 ```powershell
 npm.cmd install          # 代理：$env:HTTPS_PROXY='http://127.0.0.1:7897'
 npm.cmd run typecheck
-npm.cmd test             # 238 个离线测试（node --experimental-strip-types --test）
+npm.cmd test             # 241 个离线测试（node --experimental-strip-types --test；6 个真机测试默认跳过）
 npm.cmd run build        # 产出 lib\，GUI 的 cordis 条目指向 lib\cli.js
 ```
 
@@ -42,3 +43,5 @@ npm.cmd run build        # 产出 lib\，GUI 的 cordis 条目指向 lib\cli.js
 - 自绘界面（微信聊天区、Qt）UIA 覆盖有限，靠截图 + OCR 兜底；`grid:true` 时 OCR 会把网格标注也读出来。
 - 用户同意框默认关（钩子只做「检测到输入就不做这一步」）。
 - 快照很大时不能中断（FindAll 一次扫完），预算 500 行 / 10,000 节点 / 1 s 超时。
+- 存储过程 `script` 里不替换 `{{参数}}`，要用 `args.参数名`；`summary` 里只能用声明的参数、`count`、脚本的 `as` 名。
+- 网页过程里 `click` 点 DeepSeek Harness 的会话列表行不跳转（行是 draggable，CDP 鼠标点击被拖拽层吃掉），过程里用 `script` 调 `el.click()`。
