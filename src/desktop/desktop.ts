@@ -5,6 +5,7 @@ import type { DesktopDriver } from './driver.ts';
 import { isRunning } from './processes.ts';
 import { createRecording } from './recording.ts';
 import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs, type SnapshotInput } from './snapshot.ts';
+import { createTakeover } from './takeover.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { watching } from './watching.ts';
 
@@ -82,6 +83,8 @@ export function createDesktop(deps: {
   companion?(): string;
   /** A banner that could not be drawn: said in the host's health, never a failed action of the agent's. */
   signFault?(text: string | undefined): void;
+  /** Stops the whole computer use the way the user's stop does when the agent keeps acting after the user took over; without it this desktop alone stops. */
+  stopped?(): void;
   lingerMs?: number;
 }) {
   const running = deps.running ?? isRunning, settleMs = deps.settleMs ?? SETTLE_MS, appearMs = deps.appearMs ?? APPEAR_MS;
@@ -309,9 +312,11 @@ export function createDesktop(deps: {
     },
   };
 
+  const takeover = createTakeover({ call, halt: deps.stopped ?? (() => { turns.halt(); }), sign: show => sign(show) });
   const turns = createTurns<DesktopInput>({
     run, sign, recording, app: () => window?.app, ...(deps.lingerMs === undefined ? {} : { lingerMs: deps.lingerMs }),
     acted: what => { acted = { what, at: Date.now() }; },
+    takeover,
   });
   return {
     actions: turns.actions, act: turns.act, recent: turns.recent, halt: turns.halt, release: turns.release, halted: turns.halted,
@@ -325,4 +330,6 @@ export interface DesktopInput extends SnapshotInput {
   hold?: number;
   /** For `record`: how long, and how far apart the frames are. For `review`: a stretch of the recording, or one moment of it. */
   seconds?: number; every?: number; from?: number; to?: number; at?: number; pause?: boolean;
+  /** For input actions: go ahead although the user touched mouse or keyboard since the agent's last step; the result then says so. */
+  insist?: boolean;
 }

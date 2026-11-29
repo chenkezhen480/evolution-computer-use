@@ -1,5 +1,6 @@
 import type { Image } from '../shared/image.ts';
 import type { Recording } from './recording.ts';
+import type { TakeoverWatch } from './takeover.ts';
 
 /** What one desktop action hands back: short text, and the picture the agent acts on (`caption` when it is not a picture of now). */
 export interface DesktopResult { text: string; image?: Image }
@@ -27,6 +28,8 @@ export function createTurns<I extends { action: string }>(deps: {
   app(): string | undefined;
   /** The agent sent input; `what` is how it is named to the agent. */
   acted?(what: string): void;
+  /** The watch for the user taking the computer back: an input action that comes after the user's own input is refused. */
+  takeover?: TakeoverWatch;
   lingerMs?: number;
 }) {
   let queue: Promise<unknown> = Promise.resolve(), halted = false, stops = 0, busy = 0, hideTimer: ReturnType<typeof setTimeout> | undefined;
@@ -57,12 +60,13 @@ export function createTurns<I extends { action: string }>(deps: {
         busy++;
         try {
           await deps.sign(true);
-          const result = await work(input);
+          // Input goes through the takeover watch, which may refuse it; a refusal is the agent's to hear, not the user's stop.
+          const result = what && deps.takeover ? await deps.takeover.around(input, () => work(input)) : await work(input);
           if (stops !== before) throw new Error(STOPPED);
           await deps.sign(true);
           return result;
         } catch (error) {
-          throw stops !== before ? new Error(STOPPED) : error;
+          throw stops !== before && !deps.takeover?.refused(error) ? new Error(STOPPED) : error;
         } finally { busy--; if (!halted) linger(); }
       });
       queue = done.catch(() => {});
@@ -83,10 +87,10 @@ export function createTurns<I extends { action: string }>(deps: {
       if (wasRecording) void deps.recording.stop(true);
       return { cut: busy > 0, recording: wasRecording };
     },
-    /** The user released the agent: it may use the computer again. */
-    release(): void { halted = false; },
+    /** The user released the agent: it may use the computer again; what they typed to say so is not a takeover. */
+    release(): void { halted = false; deps.takeover?.reset(); },
     halted: () => halted,
     /** When the switch goes off. */
-    reset(): void { halted = false; quiet(); },
+    reset(): void { halted = false; quiet(); deps.takeover?.reset(); },
   };
 }
