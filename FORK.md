@@ -12,8 +12,8 @@
 | 2 | ref 门禁 `click ref:"#N" snapshot:"sK"`（STALE_SNAPSHOT / STALE_REF 失败关闭）、四级投递 UIA Pattern → PostMessage → SendInput → 报错（前台跳过 PostMessage）、`target:{pid,hwnd,title,exe}`、语义锚点 `anchor:{role,name,automationId,nth}`（动作时重新快照找到再点，找不到 NO_MATCH）、存储过程 `snapshot` 步骤与 `ref/anchor` | dsh-desktop-uia | c71ede6, b398257 |
 | 3 | 用户接管：WH_MOUSE_LL / WH_KEYBOARD_LL 低级钩子（注入事件忽略），每个输入步骤前查 `takeoverStatus`，用户动过 → 这一步不做；10 秒内 3 次 → 停下（= 双击 Esc）；`insist:true` 覆盖；60 秒空闲自动解除；助手无响应时放行 | dsh-desktop-takeover | cb4dc77 |
 | 4 | 执行语义：`retry{times,waitMs}`（非 outward）、`onError: stop|passInput|errorBranch`、`waitFor{text,title,idleMs,timeoutMs,pollMs}`、人审门 `confirm` + `procedure_run approve{runId,decision}`、运行日志 `<dataDir>\runs\<runId>.jsonl`、失败原因分类（STALE_REF / ELEMENT_NOT_FOUND / TIMEOUT / DELIVERY_FALLBACK / USER_TOOK_OVER / EMPTY_RESULT / ERROR） | dsh-desktop-exec | 4f2e553, a95f4b1 |
-| 5 | 观感：截图封顶 1920×1080（原图尺寸写在结果里，坐标按比例换算）、几何校验（截图前后窗口矩形比对，变了就重拍一次并提示）、`grid:true` 网格与坐标标注、`ocr:true` Windows.Media.Ocr zh-Hans（≤80 行，原图像素中心坐标）、`fullRes:true` 看原图 | dsh-desktop-polish | 5d6ce41 |
-| 集成 | 以上合并 | **dsh-desktop-integ** | a16ec0f, b398257, 3a7ed34 |
+| 5 | 观感：截图封顶 1920×1080（原图尺寸写在结果里，坐标按比例换算）、几何校验（截图前后窗口矩形比对，变了就重拍一次并提示）、`grid:true` 网格与坐标标注、`ocr:true` Windows.Media.Ocr zh-Hans（≤80 行，原图像素中心坐标）、`fullRes:true` 看原图；OCR 结果去掉汉字/假名/全角之间的空格（「工 作 台」→「工作台」，挨着字母数字的不动） | dsh-desktop-polish | 5d6ce41, a5b9c53 |
+| 集成 | 以上合并 | **dsh-desktop-integ** | a16ec0f, b398257, 3a7ed34, a5b9c53 |
 
 工具面不变：仍是 15 个工具，只给 `desktop` 加了 action 与参数（snapshot / ref / anchor / target / insist / fullRes / grid / ocr），`procedure_run` 加 `approve`，存储过程多几个键。自进化规则不变（同名覆盖留旧版、空结果=失败、回退 ≤2、outward 不自动重试）。
 
@@ -22,7 +22,7 @@
 ```powershell
 npm.cmd install          # 代理：$env:HTTPS_PROXY='http://127.0.0.1:7897'
 npm.cmd run typecheck
-npm.cmd test             # 237 个离线测试（node --experimental-strip-types --test）
+npm.cmd test             # 238 个离线测试（node --experimental-strip-types --test）
 npm.cmd run build        # 产出 lib\，GUI 的 cordis 条目指向 lib\cli.js
 ```
 
@@ -32,7 +32,7 @@ npm.cmd run build        # 产出 lib\，GUI 的 cordis 条目指向 lib\cli.js
 
 `引擎数据\.dsh\profiles\web\cordis.patch.yml` 条目 `mcp-evolution-computer-use`：
 `command: C:\Program Files\nodejs\node.exe`，`args: [<本目录>\lib\cli.js, --desktop, foreground, --data, D:\工作台\插件工坊\ecudata, --name, 插件工坊]`。
-改完要重启 GUI；回滚 = 改回 `cmd /c npx -y evolution-computer-use …`（备份 `cordis.patch.yml.bak-20261130-0241-pre-fork`）。
+保存 patch 后 GUI 会自动换成新的服务进程（不必重启）；若本会话仍连着旧进程，结束旧的 `lib\cli.js` node 进程即可让客户端改连新的。回滚 = 改回 `cmd /c npx -y evolution-computer-use …`（备份 `cordis.patch.yml.bak-20261130-0241-pre-fork`）。
 
 ## 已知缺口（验收时看）
 
