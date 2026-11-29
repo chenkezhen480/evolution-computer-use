@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { desktopKey, dragged, holdMs, IMAGE_EDGE, largest, NOTCHES, pressed, VK, windowsNamed, ZOOM_GROW, type DesktopInput, type Listed } from './desktop.ts';
 import type { DesktopDriver } from './driver.ts';
 import { createRecording } from './recording.ts';
+import { center, coarse, deliveryFallback, guard, INVOKE_MS, readInvoke, refTag, refText, resolveElement, type Click, type Element, type Level } from './ref.ts';
 import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs } from './snapshot.ts';
 import { createTakeover } from './takeover.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
@@ -120,6 +121,39 @@ export function createScreen(deps: {
     }),
   });
 
+  /**
+   * A click on a snapshot element by its present place: through UI Automation itself where the element offers a pattern and
+   * the click is a plain one (no input at all), else the real mouse at the element's center on the screen. A posted message is
+   * skipped here on purpose: it can miss without a sign, and the real mouse is what foreground mode is for.
+   */
+  async function deliver(target: Element, click: Click): Promise<{ level: Level; note: string }> {
+    const plain = !click.right && click.count === 1 && click.hold === 0;
+    let note = '';
+    if (plain) {
+      const act = readInvoke(await hands('invoke', { snapshot: target.snapshot, n: target.n, timeoutMs: INVOKE_MS }), target);
+      if (act.done) return { level: 'uia', note: act.busy ? '程序还在忙，动作已经送达。' : '' };
+      if (act.error) note = `UIA Pattern 没做成（${act.error.length > 120 ? `${act.error.slice(0, 120)}…` : act.error}），改为点它。`;
+    }
+    try {
+      await hands('rclick', { x: target.origin.x + center(target.rect).x, y: target.origin.y + center(target.rect).y, ...click });
+      return { level: 'sendinput', note };
+    } catch (error) {
+      throw deliveryFallback(target, ['UIA Pattern', 'SendInput'], error instanceof Error ? error.message : String(error), true);
+    }
+  }
+  /** The first half of every ref action: which window, which snapshot, which element now, and nothing done on one that cannot be acted on. The registry lives in `hands`, where snapshots were taken. */
+  function element(input: DesktopInput) {
+    return resolveElement({
+      call: hands,
+      windows: async () => { const listed = await eyes('windows'); return { windows: (listed.windows as Listed[] | undefined) ?? [], foreground: Number(listed.foreground ?? 0) }; },
+    }, input).then(found => guard(found.element));
+  }
+  /** The picture mark of a click on an element: its center in screen pixels, back in the last picture's pixels when there is one. */
+  function mark(target: Element): { x: number; y: number } | undefined {
+    const at = center(target.rect);
+    return view ? { x: Math.round((target.origin.x + at.x - view.left) / view.scale), y: Math.round((target.origin.y + at.y - view.top) / view.scale) } : undefined;
+  }
+
   const run: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = {
     record: input => watch.record(input),
     stop: () => watch.stop(),
@@ -127,17 +161,35 @@ export function createScreen(deps: {
     open: input => open(input.app),
     shot: () => shot(),
     click: async input => {
+      if (input.ref !== undefined) {
+        const target = await element(input);
+        const { level, note } = await deliver(target, { right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
+        return { ...await after(`${pressed('点击', input.hold)}${note}\n${refText(target, level, input)}。`, level === 'uia' ? undefined : mark(target)), delivery: coarse(level), ref: refTag(target) };
+      }
       const at = onScreen(input.x, input.y);
       await hands('rclick', { x: at.x, y: at.y, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
       return after(pressed('点击', input.hold), at.local);
     },
     drag: async input => {
+      if (input.ref !== undefined) {
+        const target = await element(input);
+        const to = onScreen(input.x2, input.y2), from = { x: target.origin.x + center(target.rect).x, y: target.origin.y + center(target.rect).y };
+        await hands('rdrag', { x: from.x, y: from.y, x2: to.x, y2: to.y, right: input.right === true, hold: holdMs(input.hold) });
+        return { ...await after(`${dragged(input.hold)}\n${refText(target, 'sendinput', input)}。`, mark(target)), delivery: 'foreground', ref: refTag(target) };
+      }
       const from = onScreen(input.x, input.y), to = onScreen(input.x2, input.y2);
       await hands('rdrag', { x: from.x, y: from.y, x2: to.x, y2: to.y, right: input.right === true, hold: holdMs(input.hold) });
       return after(dragged(input.hold), to.local);
     },
     type: async input => {
       if (typeof input.text !== 'string' || !input.text) throw new Error('text 不能是空的');
+      if (input.ref !== undefined) {
+        const target = await element(input);
+        const { level, note } = await deliver(target, { right: false, count: 1, hold: 0 });
+        await hands('rtype', { text: input.text });
+        if (input.submit) await hands('rkey', { vk: VK.return, modifiers: [] });
+        return { ...await after(`${input.submit ? '已输入并回车。' : '已输入。'}${note}\n${refText(target, level, input)}。`, level === 'uia' ? undefined : mark(target)), delivery: coarse(level), ref: refTag(target) };
+      }
       const at = input.x !== undefined || input.y !== undefined ? onScreen(input.x, input.y) : undefined;
       if (at) await hands('rclick', { x: at.x, y: at.y, right: false, count: 1 });
       await hands('rtype', { text: input.text });
@@ -145,12 +197,23 @@ export function createScreen(deps: {
       return after(input.submit ? '已输入并回车。' : '已输入。', at?.local);
     },
     press: async input => {
+      if (input.ref !== undefined) {
+        const target = await element(input);
+        const { level, note } = await deliver(target, { right: false, count: 1, hold: 0 });
+        await hands('rkey', { ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
+        return { ...await after(`${pressed(`按 ${input.key}`, input.hold)}${note}\n${refText(target, level, input)}。`, level === 'uia' ? undefined : mark(target)), delivery: coarse(level), ref: refTag(target) };
+      }
       await hands('rkey', { ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
       return after(pressed(`按 ${input.key}`, input.hold));
     },
     scroll: async input => {
       const step = { up: [NOTCHES, 0], down: [-NOTCHES, 0], left: [0, -NOTCHES], right: [0, NOTCHES] }[String(input.direction)];
       if (!step) throw new Error('direction 只能是 up、down、left 或 right');
+      if (input.ref !== undefined) {
+        const target = await element(input);
+        await hands('rscroll', { x: target.origin.x + center(target.rect).x, y: target.origin.y + center(target.rect).y, up: step[0], right: step[1] });
+        return { ...await after(`已滚动。\n${refText(target, 'sendinput', input)}。`, mark(target)), delivery: 'foreground', ref: refTag(target) };
+      }
       if (!view) throw new Error('还没看过屏幕：先 desktop shot');
       const at = input.x === undefined && input.y === undefined ? onScreen(view.width / 2, view.height / 2) : onScreen(input.x, input.y);
       await hands('rscroll', { x: at.x, y: at.y, up: step[0], right: step[1] });
