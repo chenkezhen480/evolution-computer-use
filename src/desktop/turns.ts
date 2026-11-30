@@ -1,8 +1,9 @@
 import type { Image } from '../shared/image.ts';
 import type { Recording } from './recording.ts';
+import type { TakeoverWatch } from './takeover.ts';
 
-/** What one desktop action hands back: short text, and the picture the agent acts on (`caption` when it is not a picture of now). */
-export interface DesktopResult { text: string; image?: Image }
+/** What one desktop action hands back: short text, and the picture the agent acts on (`caption` when it is not a picture of now). `delivery` and `ref` (ref actions only) say how a click on a snapshot element reached the application, for the caller to read as well as the agent: `background` left the user's input alone (a UIA pattern or a posted message), `foreground` moved the real mouse; the finer level is in the text. */
+export interface DesktopResult { text: string; image?: Image; delivery?: 'background' | 'foreground'; ref?: string }
 export interface DesktopAction { at: string; action: string; app?: string; ok: boolean }
 
 /** What the agent is told once the user has stopped it: in the step that was cut off, and in every later one. */
@@ -27,6 +28,8 @@ export function createTurns<I extends { action: string }>(deps: {
   app(): string | undefined;
   /** The agent sent input; `what` is how it is named to the agent. */
   acted?(what: string): void;
+  /** The watch for the user taking the computer back: an input action that comes after the user's own input is refused. */
+  takeover?: TakeoverWatch;
   lingerMs?: number;
 }) {
   let queue: Promise<unknown> = Promise.resolve(), halted = false, stops = 0, busy = 0, hideTimer: ReturnType<typeof setTimeout> | undefined;
@@ -46,23 +49,27 @@ export function createTurns<I extends { action: string }>(deps: {
     act(input: I): Promise<DesktopResult> {
       const work = deps.run[input.action];
       if (!work) return Promise.reject(new Error(`不认识的 action：${input.action}，可用：${Object.keys(deps.run).join('、')}`));
+      // An anchor is a ref spelled the interface's way ({role, name, …} instead of #编号); the actions themselves need only know `ref`.
+      const refLike = input as I & { ref?: unknown; anchor?: unknown };
+      const effective = refLike.anchor !== undefined && refLike.ref === undefined ? { ...input, ref: refLike.anchor } : input;
       const touches = input.action !== 'review';
       const done = queue.then(async () => {
         if (touches && halted) throw new Error(STOPPED);
         const what = INPUTS[input.action];
         // The agent's own input may have paused or started it, so a pause made for the agent is no longer taken for granted.
         if (what) { deps.acted?.(what); deps.recording.touched(); }
-        if (!touches) return work(input);
+        if (!touches) return work(effective);
         const before = stops;
         busy++;
         try {
           await deps.sign(true);
-          const result = await work(input);
+          // Input goes through the takeover watch, which may refuse it; a refusal is the agent's to hear, not the user's stop.
+          const result = what && deps.takeover ? await deps.takeover.around(effective, () => work(effective)) : await work(effective);
           if (stops !== before) throw new Error(STOPPED);
           await deps.sign(true);
           return result;
         } catch (error) {
-          throw stops !== before ? new Error(STOPPED) : error;
+          throw stops !== before && !deps.takeover?.refused(error) ? new Error(STOPPED) : error;
         } finally { busy--; if (!halted) linger(); }
       });
       queue = done.catch(() => {});
@@ -83,10 +90,10 @@ export function createTurns<I extends { action: string }>(deps: {
       if (wasRecording) void deps.recording.stop(true);
       return { cut: busy > 0, recording: wasRecording };
     },
-    /** The user released the agent: it may use the computer again. */
-    release(): void { halted = false; },
+    /** The user released the agent: it may use the computer again; what they typed to say so is not a takeover. */
+    release(): void { halted = false; deps.takeover?.reset(); },
     halted: () => halted,
     /** When the switch goes off. */
-    reset(): void { halted = false; quiet(); },
+    reset(): void { halted = false; quiet(); deps.takeover?.reset(); },
   };
 }

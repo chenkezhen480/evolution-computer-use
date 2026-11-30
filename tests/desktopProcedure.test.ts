@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseProcedure } from '../src/procedures/format.ts';
-import { runProcedure } from '../src/procedures/run.ts';
+import { describeStep, isPaused, runProcedure } from '../src/procedures/run.ts';
 import { createProcedureLibrary, type ProcedureLibrary } from '../src/procedures/library.ts';
 import { computerTools, type ToolsDeps } from '../src/tools.ts';
 import type { DesktopInput } from '../src/desktop/desktop.ts';
@@ -36,10 +36,10 @@ test('a desktop operation is saved with its own steps, and what does not belong 
   const refused = (change: object, why: RegExp) => assert.throws(() => parseProcedure({ ...POST, ...change }), why);
   refused({ onAlarm: true }, /onAlarm：桌面上的操作不能用/);
   refused({ where: 'web' }, /where：只能是 desktop/);
-  refused({ steps: [{ extract: { list: { css: '.a' }, fields: { a: { css: '.b' } } } }] }, /每一步只能有一个动作（open、click、drag、type、press、scroll、wait）/);
+  refused({ steps: [{ extract: { list: { css: '.a' }, fields: { a: { css: '.b' } } } }] }, /每一步只能有一个动作（open、click、drag、type、press、scroll、snapshot、wait）/);
   refused({ steps: [{ press: 'win+r' }] }, /steps\[0\]\.press：不认识按键 win\+r/);
   refused({ steps: [{ type: { text: 'x', x: 3 } }] }, /steps\[0\]\.type\.y：应该是截图上的像素/);
-  refused({ steps: [{ click: { x: 1, y: 2, anchor: 'a' } }] }, /不认识 anchor/);
+  refused({ steps: [{ click: { x: 1, y: 2, anchor: 'a' } }] }, /元素要么写 x、y，要么写 ref 或 anchor，别混着写/);
   refused({ steps: [{ wait: { text: '好了' } }] }, /不认识 text/);
   refused({ steps: [{ open: '{{who}}' }] }, /\{\{who\}\} 不是已声明的参数/);
   assert.equal(parseProcedure({ ...POST, where: undefined, steps: [{ open: 'https://a.cn/' }] }).where, undefined, 'a page operation is as before');
@@ -62,6 +62,34 @@ test('a desktop step that fails stops the run and says whether something may hav
   const late = await runProcedure(parseProcedure(POST), { text: '扒' }, hands(input => input.x === 253 ? '没做成：window is gone' : undefined));
   assert.deepEqual(late.ok ? null : [late.step, late.action, late.outwardDone], [8, '点（253, 878）', true]);
   await assert.rejects(runProcedure(parseProcedure(POST), { text: '扒' }, { open: async () => {} } as never), /是用户电脑上的操作，要在桌面控制里跑/);
+});
+
+const BY_REF = { ...POST, steps: [
+  { snapshot: { target: { title: '朋友圈' }, budget: 200 } },
+  { click: { anchor: { role: 'Button', name: '发送' } } },
+  { click: { ref: '#3', snapshot: 's1' } },
+  { press: 'Enter', anchor: { automationId: 'Send' } },
+  { type: { ref: '#2', text: '{{text}}' } },
+  { scroll: { direction: 'down', anchor: { name: '列表' } } },
+] };
+
+test('a stored step by ref or anchor reaches the hands as written (the anchor as the anchor field the hands turn into a ref), a snapshot step as its own action; a run that finds nothing names ELEMENT_NOT_FOUND', async () => {
+  const h = hands();
+  const result = await runProcedure(parseProcedure(BY_REF), { text: '扒' }, h);
+  assert.deepEqual(result, { ok: true, rows: [], values: {} });
+  assert.deepEqual(h.done, [
+    { action: 'snapshot', target: { title: '朋友圈' }, budget: 200 },
+    { action: 'click', anchor: { role: 'Button', name: '发送' } },
+    { action: 'click', ref: '#3', snapshot: 's1' },
+    { action: 'press', key: 'Enter', anchor: { automationId: 'Send' } },
+    { action: 'type', text: '扒', ref: '#2' },
+    { action: 'scroll', direction: 'down', anchor: { name: '列表' } },
+  ]);
+  const missed = await runProcedure(parseProcedure(BY_REF), { text: '扒' }, hands(input => input.action === 'click' && input.anchor !== undefined ? '找不到匹配的元素：role "Button" name "发送"（在「朋友圈」的快照 s1 里找的，共 12 个元素）' : undefined));
+  assert.deepEqual(missed.ok || isPaused(missed) ? null : [missed.step, missed.action, missed.reason], [2, '点 role "Button" name "发送"', 'ELEMENT_NOT_FOUND']);
+  assert.equal(describeStep(parseProcedure(BY_REF).steps[0]!), '列出界面元素（窗口「朋友圈」）');
+  assert.equal(describeStep(parseProcedure(BY_REF).steps[2]!), '点 ref #3（快照 s1）');
+  assert.equal(describeStep(parseProcedure(BY_REF).steps[3]!), '按 Enter（在 automationId "Send" 上）');
 });
 
 // Her first saved desktop operation, as she wrote it: no pause before the windows a click opens, nothing marked outward.

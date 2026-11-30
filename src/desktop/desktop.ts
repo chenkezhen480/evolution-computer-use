@@ -4,6 +4,10 @@ import { join } from 'node:path';
 import type { DesktopDriver } from './driver.ts';
 import { isRunning } from './processes.ts';
 import { createRecording } from './recording.ts';
+import { findSnapshotWindow, formatSnapshot, parseSnapshot, snapshotArgs, type SnapshotInput, type SnapshotWindow } from './snapshot.ts';
+import { shotCaption, shotNotes, shotOptions, type OcrLine, type ShotOptions, type Taken } from './polish.ts';
+import { createTakeover } from './takeover.ts';
+import { center, coarse, deliveryFallback, guard, INVOKE_MS, readInvoke, refTag, refText, resolveElement, type Click, type Element, type Level, type UiaAnchor } from './ref.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { watching } from './watching.ts';
 
@@ -12,7 +16,7 @@ export { STOPPED, type DesktopAction, type DesktopResult } from './turns.ts';
 export type Desktop = ReturnType<typeof createDesktop>;
 
 /** The screenshot's long edge; the agent's coordinates are in this image's pixels and are mapped back to the window's. */
-export const IMAGE_EDGE = 1280;
+export const IMAGE_EDGE = 1920;
 /** A zoomed part is enlarged at most this many times, past which it only gets blurrier. */
 export const ZOOM_GROW = 4;
 const WINDOWS_SHOWN = 30;
@@ -81,6 +85,8 @@ export function createDesktop(deps: {
   companion?(): string;
   /** A banner that could not be drawn: said in the host's health, never a failed action of the agent's. */
   signFault?(text: string | undefined): void;
+  /** Stops the whole computer use the way the user's stop does when the agent keeps acting after the user took over; without it this desktop alone stops. */
+  stopped?(): void;
   lingerMs?: number;
 }) {
   const running = deps.running ?? isRunning, settleMs = deps.settleMs ?? SETTLE_MS, appearMs = deps.appearMs ?? APPEAR_MS;
@@ -139,19 +145,29 @@ export function createDesktop(deps: {
     const what = [appeared.length ? `出现了${appeared.join('、')}` : '', gone.length ? `关掉了${gone.join('、')}` : ''].filter(Boolean).join('，');
     return `\n窗口变了：${what}（在上一次${acted.what}之后 ${((Date.now() - acted.at) / 1000).toFixed(1)} 秒内）。窗口是过一会儿才变的；存成操作时，用到它的那一步前面要加 wait，回放时步与步之间不停。`;
   }
-  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string }> {
+  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }, options?: ShotOptions): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string; taken: Taken; ocrLines: OcrLine[] | undefined; ocrError: string | undefined }> {
     const seen = await visible(), { hwnd } = seen.open;
     const file = join(tmpdir(), `evolution-cu-desktop-${process.pid}-${++shots}.png`);
     try {
-      const shot = await call('shot', { hwnd, file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
-      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), also: changes(seen) + others(seen) };
+      // A zoomed part is taken from the original pixels at their own size, so it stays sharp: no cap there.
+      const shot = await call('shot', { hwnd, file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0, ...shotOptions(options ?? {}) }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
+      const width = Number(shot.width), height = Number(shot.height), clientWidth = Number(shot.clientWidth);
+      const lines = Array.isArray(shot.ocr) ? (shot.ocr as OcrLine[]).map(line => ({ text: String(line.text ?? ''), cx: Number(line.cx), cy: Number(line.cy) })) : undefined;
+      return {
+        data: readFileSync(file), width, height, clientWidth, also: changes(seen) + others(seen),
+        taken: { width, height, fullWidth: clientWidth, fullHeight: Number(shot.clientHeight), unstable: shot.unstable === true },
+        ocrLines: shot.ocrError ? [] : lines, ocrError: typeof shot.ocrError === 'string' ? shot.ocrError : undefined,
+      };
     } finally { rmSync(file, { force: true }); }
   }
-  async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
-    const taken = await picture(undefined, mark);
+  /** `识别到的文字：` is appended when text was read; the original's size is said when the picture was capped. */
+  async function shot(said = '', mark?: { x: number; y: number }, options?: ShotOptions): Promise<DesktopResult> {
+    const taken = await picture(undefined, mark, options);
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     view = { scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height };
-    return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+    const asked = options?.ocr === true;
+    const ocr = asked ? { lines: taken.ocrLines ?? [], ...(taken.ocrError ? { error: taken.ocrError } : {}) } : undefined;
+    return { text: `${said}${current().app} 的截图附在结果里（${shotCaption(taken.width, taken.height, taken.taken.fullWidth, taken.taken.fullHeight)}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${shotNotes(taken.taken, ocr)}${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
   /** After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. */
   async function after(done: string, clicked?: { x: number; y: number }): Promise<DesktopResult> {
@@ -255,24 +271,81 @@ export function createDesktop(deps: {
     },
   });
 
+  /**
+   * A click on a snapshot element by its present place: through UI Automation itself where the element offers a pattern and the
+   * click is a plain one (no input at all, and the window need not be in front), else posted to the window at its center. When
+   * that fails too there is nothing left in background mode, and the agent is told so rather than left guessing.
+   */
+  async function deliver(target: Element, click: Click): Promise<{ level: Level; note: string }> {
+    const plain = !click.right && click.count === 1 && click.hold === 0;
+    let note = '';
+    if (plain) {
+      const act = readInvoke(await call('invoke', { snapshot: target.snapshot, n: target.n, timeoutMs: INVOKE_MS }), target);
+      if (act.done) return { level: 'uia', note: act.busy ? '程序还在忙，动作已经送达。' : '' };
+      if (act.error) note = `UIA Pattern 没做成（${act.error.length > 120 ? `${act.error.slice(0, 120)}…` : act.error}），改为点它。`;
+    }
+    try {
+      await call('click', { hwnd: target.hwnd, ...center(target.rect), ...click });
+      return { level: 'postmessage', note };
+    } catch (error) {
+      throw deliveryFallback(target, ['UIA Pattern', 'PostMessage'], error instanceof Error ? error.message : String(error), false);
+    }
+  }
+  /** The element's window becomes the one being worked on, so the picture after the action is of it even if it was never opened. */
+  function adopt(listed: SnapshotWindow): void {
+    if (window?.hwnd === listed.hwnd) return;
+    if (window?.pid !== listed.pid) known = undefined;
+    window = { hwnd: listed.hwnd, pid: listed.pid, app: listed.title || listed.exe };
+    view = undefined;
+  }
+  /** The first half of every ref action: which window, which snapshot, which element now, and nothing done on one that cannot be acted on. */
+  async function element(input: DesktopInput): Promise<{ target: Element; listed: SnapshotWindow | undefined }> {
+    const found = await resolveElement({ call, windows: list }, input, window);
+    return { target: guard(found.element), listed: found.window };
+  }
+  /** The picture mark of a click on an element: its present center, already in window pixels; none for a pattern, which clicked nothing. */
+  const mark = (level: Level, target: Element) => level === 'uia' ? undefined : center(target.rect);
+
   const run: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = {
     record: input => watch.record(input),
     stop: () => watch.stop(),
     review: input => watch.review(input),
     open: input => open(input.app),
-    shot: () => shot(),
+    shot: input => shot('', undefined, input),
     click: async input => {
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        const { level, note } = await deliver(target, { right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
+        const result = await after(`${pressed('点击', input.hold)}${note}\n${refText(target, level, input)}。`, mark(level, target));
+        return { ...result, delivery: coarse(level), ref: refTag(target) };
+      }
       const at = onWindow(input.x, input.y);
       await call('click', { hwnd: current().hwnd, ...at, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
       return after(pressed('点击', input.hold), at);
     },
     drag: async input => {
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        const from = center(target.rect), to = onWindow(input.x2, input.y2);
+        await call('drag', { hwnd: target.hwnd, x: from.x, y: from.y, x2: to.x, y2: to.y, right: input.right === true, hold: holdMs(input.hold) });
+        return { ...await after(`${dragged(input.hold)}\n${refText(target, 'postmessage', input)}。`, from), delivery: 'background', ref: refTag(target) };
+      }
       const from = onWindow(input.x, input.y), to = onWindow(input.x2, input.y2);
       await call('drag', { hwnd: current().hwnd, x: from.x, y: from.y, x2: to.x, y2: to.y, right: input.right === true, hold: holdMs(input.hold) });
       return after(dragged(input.hold), to);
     },
     type: async input => {
       if (typeof input.text !== 'string' || !input.text) throw new Error('text 不能是空的');
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        const { level, note } = await deliver(target, { right: false, count: 1, hold: 0 });
+        await call('type', { hwnd: target.hwnd, text: input.text });
+        if (input.submit) await call('key', { hwnd: target.hwnd, vk: VK.return, modifiers: [] });
+        return { ...await after(`${input.submit ? '已输入并回车。' : '已输入。'}${note}\n${refText(target, level, input)}。`, mark(level, target)), delivery: coarse(level), ref: refTag(target) };
+      }
       const at = input.x !== undefined || input.y !== undefined ? onWindow(input.x, input.y) : undefined;
       if (at) await call('click', { hwnd: current().hwnd, ...at, right: false, count: 1 });
       await call('type', { hwnd: current().hwnd, text: input.text });
@@ -280,12 +353,25 @@ export function createDesktop(deps: {
       return after(input.submit ? '已输入并回车。' : '已输入。', at);
     },
     press: async input => {
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        const { level, note } = await deliver(target, { right: false, count: 1, hold: 0 });
+        await call('key', { hwnd: target.hwnd, ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
+        return { ...await after(`${pressed(`按 ${input.key}`, input.hold)}${note}\n${refText(target, level, input)}。`, mark(level, target)), delivery: coarse(level), ref: refTag(target) };
+      }
       await call('key', { hwnd: current().hwnd, ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
       return after(pressed(`按 ${input.key}`, input.hold));
     },
     scroll: async input => {
       const step = { up: [NOTCHES, 0], down: [-NOTCHES, 0], left: [0, -NOTCHES], right: [0, NOTCHES] }[String(input.direction)];
       if (!step) throw new Error('direction 只能是 up、down、left 或 right');
+      if (input.ref !== undefined) {
+        const { target, listed } = await element(input);
+        if (listed) adopt(listed);
+        await call('scroll', { hwnd: target.hwnd, ...center(target.rect), up: step[0], right: step[1] });
+        return { ...await after(`已滚动。\n${refText(target, 'postmessage', input)}。`, center(target.rect)), delivery: 'background', ref: refTag(target) };
+      }
       if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
       const at = input.x === undefined && input.y === undefined ? onWindow(view.width / 2, view.height / 2) : onWindow(input.x, input.y);
       await call('scroll', { hwnd: current().hwnd, ...at, up: step[0], right: step[1] });
@@ -297,11 +383,23 @@ export function createDesktop(deps: {
       const part = await picture({ x: from.x, y: from.y, w: to.x - from.x, h: to.y - from.y });
       return { text: '放大的局部附在结果里；在它上面量的坐标不能直接点，回到整张截图上点。', image: { data: part.data, mediaType: 'image/png' } };
     },
+    snapshot: async input => {
+      // Read only: which window, then its elements. Without a target it is the window being worked on, else the one in front.
+      const listed = await list();
+      let target = input.target;
+      if (!target && window && listed.windows.some(entry => entry.hwnd === window?.hwnd)) target = { hwnd: window.hwnd };
+      const chosen = findSnapshotWindow(listed.windows, listed.foreground, target);
+      const data = parseSnapshot(await call('snapshot', { hwnd: chosen.hwnd, ...snapshotArgs(input) }));
+      // Positions in the window's picture pixels: relative to the window, divided by the cap when the picture was shrunk.
+      return { text: formatSnapshot(data, view ? { origin: data.rect, scale: 1 / view.scale } : undefined) };
+    },
   };
 
+  const takeover = createTakeover({ call, halt: deps.stopped ?? (() => { turns.halt(); }), sign: show => sign(show) });
   const turns = createTurns<DesktopInput>({
     run, sign, recording, app: () => window?.app, ...(deps.lingerMs === undefined ? {} : { lingerMs: deps.lingerMs }),
     acted: what => { acted = { what, at: Date.now() }; },
+    takeover,
   });
   return {
     actions: turns.actions, act: turns.act, recent: turns.recent, halt: turns.halt, release: turns.release, halted: turns.halted,
@@ -309,10 +407,20 @@ export function createDesktop(deps: {
     reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; recording.clear(); turns.reset(); },
   };
 }
-export interface DesktopInput {
+export interface DesktopInput extends SnapshotInput {
   action: string; app?: string; x?: number; y?: number; x2?: number; y2?: number; text?: string; submit?: boolean; key?: string; direction?: string; double?: boolean; right?: boolean;
   /** For `click`, `drag` and `press`: seconds to keep the button or the key down (a long press, or walking in a game). */
   hold?: number;
   /** For `record`: how long, and how far apart the frames are. For `review`: a stretch of the recording, or one moment of it. */
   seconds?: number; every?: number; from?: number; to?: number; at?: number; pause?: boolean;
+  /** For input actions: go ahead although the user touched mouse or keyboard since the agent's last step; the result then says so. */
+  insist?: boolean;
+  /** For `click`, `drag`, `type`, `press` and `scroll`: the `#编号` of a snapshot element to act on, in place of x、y. */
+  ref?: string;
+  /** The same by a semantic anchor {role, name, automationId, nth}: the element is found again in a fresh snapshot when the action runs. Normalized into `ref` before any action sees it. */
+  anchor?: UiaAnchor;
+  /** The snapshot the ref was listed in; without it the newest one of the target window. */
+  snapshot?: string;
+  /** For `shot`: the picture at the window's own pixels instead of capped at 1920×1080, a light grid drawn every 200 px, and the text on it read. */
+  fullRes?: boolean; grid?: boolean; ocr?: boolean;
 }

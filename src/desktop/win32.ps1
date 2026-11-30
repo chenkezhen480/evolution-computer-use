@@ -20,7 +20,45 @@ using System.Threading;
 using System.Windows.Automation;
 
 public class DeskWindow { public long hwnd { get; set; } public long owner { get; set; } public uint pid { get; set; } public string exe { get; set; } public string title { get; set; } public bool minimized { get; set; } public int width { get; set; } public int height { get; set; } }
-public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } }
+public class DeskShot {
+  public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; }
+  /** The window moved or resized while the picture was taken, twice in a row: its pixels may not be where they look. */
+  public bool unstable { get; set; }
+  /** The original pixels as a file, for the caller to read text from; removed by the caller. */
+  public string ocrFile { get; set; }
+  /** How many picture pixels one original pixel is (the cap and the fitting together), and where the picture's top left is in original pixels. */
+  public double scale { get; set; } public int regionX { get; set; } public int regionY { get; set; }
+  /** How long the picture took, in milliseconds, before any text was read. */
+  public int ms { get; set; }
+  /** Text the recognizer found, each `{text, cx, cy}`; the recognizer gives original pixels and the caller turns them into picture pixels, the ones the agent clicks with. */
+  public object[] ocr { get; set; }
+  /** The language the recognizer read in, and how long it took; or why it could not, in which case `ocr` is empty. */
+  public string ocrLanguage { get; set; } public int ocrMs { get; set; } public string ocrError { get; set; }
+}
+/** A rectangle in screen pixels, as UI Automation reports it. */
+public class TreeRect { public int x { get; set; } public int y { get; set; } public int w { get; set; } public int h { get; set; } }
+/** One element of a window's interface as the agent reads it in a snapshot: what it is, where, and what can be done with it. */
+public class TreeNode {
+  public int n { get; set; } public string role { get; set; } public string name { get; set; } public string value { get; set; } public TreeRect rect { get; set; } public string actions { get; set; }
+  public bool password { get; set; } public bool offscreen { get; set; } public bool enabled { get; set; } public int[] runtimeId { get; set; } public string automationId { get; set; }
+}
+/** A snapshot: `rect` is the client area in screen pixels and `frame` the whole window; `scanned` nodes were looked at, `found` qualified, `truncated` says any was left out by the budget, the node cap or the time. */
+public class TreeSnap {
+  public string snapshot { get; set; } public long hwnd { get; set; } public uint pid { get; set; } public string title { get; set; } public TreeRect rect { get; set; } public TreeRect frame { get; set; }
+  public int scanned { get; set; } public int found { get; set; } public bool truncated { get; set; } public TreeNode[] elements { get; set; }
+}
+/** What the registry keeps of a snapshot: which window and how many elements, never the content. */
+public class TreeKept { public string id { get; set; } public long hwnd { get; set; } public uint pid { get; set; } public string title { get; set; } public string createdAt { get; set; } public int elements { get; set; } }
+/** What became of one element of a kept snapshot when the agent refers to it again: where it is now (the client area, as in the snapshot), whether it moved, and what it still allows. */
+public class TreeHit {
+  public bool found { get; set; } public string why { get; set; } public string snapshot { get; set; } public int n { get; set; } public long hwnd { get; set; }
+  public string role { get; set; } public string name { get; set; } public TreeRect rect { get; set; } public bool offscreen { get; set; } public bool enabled { get; set; } public bool password { get; set; }
+  public string actions { get; set; } public bool moved { get; set; }
+  /** Where that window's client area starts on the screen, in screen pixels: with rect it places the element for the real mouse. */
+  public TreeRect origin { get; set; }
+}
+/** Acting on a kept element through UI Automation itself: the pattern that was used, or none, so that the caller clicks instead. */
+public class TreeAct { public string delivery { get; set; } public string pattern { get; set; } public bool pending { get; set; } public bool found { get; set; } public string why { get; set; } public string error { get; set; } }
 
 public static class Desk {
   [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
@@ -106,38 +144,65 @@ public static class Desk {
     return h;
   }
 
+  /** The window's frame and state as one word: two reads of a window that held still are the same word. */
+  static string Frame(IntPtr window) {
+    RECT r; GetWindowRect(window, out r);
+    return r.L + "," + r.T + "," + r.R + "," + r.B + "," + (IsIconic(window) ? 1 : 0);
+  }
   /**
-   * The client area as the window itself draws it, covered or not; a part of it when w > 0. The picture is shrunk to
-   * fit `edge` and enlarged at most `grow` times, so a small part can be looked at closely.
+   * The client area as the window itself draws it, covered or not; a part of it when w > 0. The window is looked at
+   * before and after the capture: a frame that changed is captured again once, and a window that still moves is
+   * pictured with `unstable` set, so the agent is told its coordinates may be off. The picture is shrunk to fit `edge`
+   * and enlarged at most `grow` times, so a small part can be looked at closely. Before that, the original pixels are
+   * shrunk once to fit capW x capH when either is given (the 1080p cap: coordinates keep their mapping through
+   * `clientWidth`, which stays the original's), a light grid is drawn on them when `grid` is set, and they are kept in
+   * a file when `ocr` is set, for the caller to read text from. `fullRes` on the caller's side passes 0 for both.
    */
-  public static DeskShot Shot(long hwnd, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
+  public static DeskShot Shot(long hwnd, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int capW, int capH, bool grid, bool ocr) {
     Aware();
     var window = Live(hwnd);
+    var clock = System.Diagnostics.Stopwatch.StartNew();
     RECT c;
     GetClientRect(window, out c);
     if (c.R <= 0 || c.B <= 0) throw new Exception("the window has no client area");
-    using (var full = new Bitmap(c.R, c.B, PixelFormat.Format32bppArgb)) {
-      using (var g = Graphics.FromImage(full)) {
-        var dc = g.GetHdc();
-        // PW_CLIENTONLY | PW_RENDERFULLCONTENT: without the second flag GPU-drawn windows come out black.
-        bool drawn;
-        try { drawn = PrintWindow(window, dc, 3); } finally { g.ReleaseHdc(dc); }
-        if (!drawn) {
-          uint pid; GetWindowThreadProcessId(window, out pid);
-          throw new Exception(Elevated(pid) ? "ELEVATED: the window belongs to a program running as administrator" : "PrintWindow failed");
-        }
-      }
-      return Render(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0);
+    bool unstable = false;
+    // The frame is read immediately before the capture and immediately after it: the same word means the window held still.
+    string before = Frame(window);
+    var full = Capture(window, c.R, c.B);
+    if (before != Frame(window)) {
+      // The window moved under the capture: once more, from a frame read immediately before it.
+      full.Dispose();
+      before = Frame(window);
+      full = Capture(window, c.R, c.B);
+      unstable = before != Frame(window);
     }
+    using (full) return Finish(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0, capW, capH, grid, ocr, unstable, clock);
   }
   /** The whole screen (every monitor), as foreground mode sees it; positions on it are screen positions from left, top. */
-  public static DeskShot Screen(string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
+  public static DeskShot Screen(string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int capW, int capH, bool grid, bool ocr) {
     Aware();
+    var clock = System.Diagnostics.Stopwatch.StartNew();
     int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
     using (var full = new Bitmap(width, height, PixelFormat.Format32bppArgb)) {
       using (var g = Graphics.FromImage(full)) g.CopyFromScreen(left, top, 0, 0, full.Size);
-      return Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top);
+      return Finish(full, file, edge, grow, x, y, w, h, markX, markY, left, top, capW, capH, grid, ocr, false, clock);
     }
+  }
+  /** The client area into a fresh bitmap of its own size, as the window draws it; an administrator's window is named. */
+  static Bitmap Capture(IntPtr window, int width, int height) {
+    var full = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+    using (var g = Graphics.FromImage(full)) {
+      var dc = g.GetHdc();
+      // PW_CLIENTONLY | PW_RENDERFULLCONTENT: without the second flag GPU-drawn windows come out black.
+      bool drawn;
+      try { drawn = PrintWindow(window, dc, 3); } finally { g.ReleaseHdc(dc); }
+      if (!drawn) {
+        full.Dispose();
+        uint pid; GetWindowThreadProcessId(window, out pid);
+        throw new Exception(Elevated(pid) ? "ELEVATED: the window belongs to a program running as administrator" : "PrintWindow failed");
+      }
+    }
+    return full;
   }
   /** A process the helper cannot read the token of runs above it: as administrator, or protected. */
   static bool Elevated(uint pid) {
@@ -146,20 +211,76 @@ public static class Desk {
     try { IntPtr token; if (!OpenProcessToken(process, 0x8, out token)) return true; CloseHandle(token); return false; }
     finally { CloseHandle(process); }
   }
-  /** A part of `full` (all of it when w is 0), fitted to `edge` and enlarged at most `grow` times, with the last click marked. */
-  static DeskShot Render(Bitmap full, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int left, int top) {
+  /**
+   * A picture on its way out: the original pixels shrunk once to the cap, gridded, kept for text, then the part of it
+   * asked for, fitted to `edge` and enlarged at most `grow` times, with the last click marked.
+   */
+  static DeskShot Finish(Bitmap full, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int left, int top, int capW, int capH, bool grid, bool ocr, bool unstable, System.Diagnostics.Stopwatch clock) {
+    // The cap: k is how many picture pixels one original pixel is from here on; the region and the mark are in original pixels.
+    double k = Fit(full.Width, full.Height, capW, capH);
+    if (grid) Grid(full, k);
+    string ocrFile = null;
+    if (ocr) { ocrFile = System.IO.Path.GetTempFileName().Replace(".tmp", ".png"); full.Save(ocrFile, ImageFormat.Png); }
+    if (k >= 1) return Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top, 1, full.Width, full.Height, unstable, ocrFile, clock);
+    int ow = Math.Max(1, Math.Min(capW > 0 ? capW : int.MaxValue, (int)Math.Round(full.Width * k))), oh = Math.Max(1, Math.Min(capH > 0 ? capH : int.MaxValue, (int)Math.Round(full.Height * k)));
+    using (var small = Shrink(full, ow, oh)) return Render(small, file, edge, grow, x, y, w, h, markX, markY, left, top, k, full.Width, full.Height, unstable, ocrFile, clock);
+  }
+  /** How far a width x height picture is shrunk to fit within capW x capH on both sides; never enlarged, 1 when it already fits. */
+  static double Fit(int width, int height, int capW, int capH) {
+    if (capW <= 0 && capH <= 0) return 1;
+    double k = Math.Min(capW > 0 ? (double)capW / width : double.MaxValue, capH > 0 ? (double)capH / height : double.MaxValue);
+    return Math.Min(k, 1);
+  }
+  /** Shrunk once with the best interpolation there is, so the cap costs as little sharpness as it can. */
+  static Bitmap Shrink(Bitmap full, int width, int height) {
+    var small = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+    using (var g = Graphics.FromImage(small)) {
+      g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+      g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+      g.CompositingMode = CompositingMode.SourceCopy;
+      g.DrawImage(full, new Rectangle(0, 0, width, height), new Rectangle(0, 0, full.Width, full.Height), GraphicsUnit.Pixel);
+    }
+    return small;
+  }
+  /**
+   * A light grid on the picture's own pixels: a hairline every 200 of them, and every 400 the count along the top and
+   * the left edge, so a number read here is the pixel the agent clicks with. It is drawn on the original pixels, where
+   * 200 picture pixels are 200 / k original ones, in letters sized to still read after the shrink to the cap (k) and at 200% screens.
+   */
+  static void Grid(Bitmap full, double k) {
+    using (var g = Graphics.FromImage(full)) {
+      int step = Math.Max(1, (int)Math.Round(200 / k)), every = Math.Max(step, (int)Math.Round(400 / k));
+      using (var pen = new Pen(Color.FromArgb(96, 128, 128, 128), 1f)) {
+        for (int x = step; x < full.Width; x += step) g.DrawLine(pen, x, 0, x, full.Height);
+        for (int y = step; y < full.Height; y += step) g.DrawLine(pen, 0, y, full.Width, y);
+      }
+      // 18 picture pixels once shrunk, so on the original they are 18 / k; at least 18, so a full-size picture keeps letters small.
+      float size = (float)Math.Max(18, Math.Round(18 / Math.Max(k, 0.01)));
+      using (var font = new Font("Segoe UI", size, FontStyle.Regular, GraphicsUnit.Pixel))
+      using (var paper = new SolidBrush(Color.FromArgb(160, 255, 255, 255)))
+      using (var ink = new SolidBrush(Color.FromArgb(200, 0, 0, 0))) {
+        for (int x = every; x < full.Width; x += every) { string t = Math.Round(x * k).ToString(); var box = g.MeasureString(t, font); g.FillRectangle(paper, x + 2, 2, box.Width + 4, box.Height); g.DrawString(t, font, ink, x + 4, 2); }
+        for (int y = every; y < full.Height; y += every) { string t = Math.Round(y * k).ToString(); var box = g.MeasureString(t, font); g.FillRectangle(paper, 2, y + 2, box.Width + 4, box.Height); g.DrawString(t, font, ink, 4, y + 2); }
+      }
+    }
+  }
+  /** A part of `full` (all of it when w is 0; the part's pixels are original ones, scaled by k), fitted to `edge` and enlarged at most `grow` times, with the last click marked. `srcW` x `srcH` is the original the agent's pixels map back to. */
+  static DeskShot Render(Bitmap full, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int left, int top, double k, int srcW, int srcH, bool unstable, string ocrFile, System.Diagnostics.Stopwatch clock) {
     var whole = new Rectangle(0, 0, full.Width, full.Height);
-    var part = w > 0 ? Rectangle.Intersect(new Rectangle(x, y, w, h), whole) : whole;
+    // The region and the mark come in original pixels; on this picture they are k times as near the corner.
+    int px = (int)Math.Round(x * k), py = (int)Math.Round(y * k), pw = (int)Math.Round(w * k), ph = (int)Math.Round(h * k);
+    var part = w > 0 ? Rectangle.Intersect(new Rectangle(px, py, pw, ph), whole) : whole;
     if (part.Width <= 0 || part.Height <= 0) throw new Exception("the region is outside the picture");
-    double k = Math.Min(grow, (double)edge / Math.Max(part.Width, part.Height));
-    int ow = Math.Max(1, (int)Math.Round(part.Width * k)), oh = Math.Max(1, (int)Math.Round(part.Height * k));
+    double fit = edge > 0 ? (double)edge / Math.Max(part.Width, part.Height) : double.MaxValue;
+    double scale = Math.Min(grow, fit);
+    int ow = Math.Max(1, (int)Math.Round(part.Width * scale)), oh = Math.Max(1, (int)Math.Round(part.Height * scale));
     using (var picture = new Bitmap(ow, oh)) {
       using (var g = Graphics.FromImage(picture)) {
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.DrawImage(full, new Rectangle(0, 0, ow, oh), part, GraphicsUnit.Pixel);
         // Where the last click landed, so a miss of a few pixels is seen and corrected rather than repeated.
         if (markX >= 0 && markY >= 0) {
-          float cx = (float)((markX - part.X) * k), cy = (float)((markY - part.Y) * k);
+          float cx = (float)((markX * k - part.X) * scale), cy = (float)((markY * k - part.Y) * scale);
           using (var pen = new Pen(Color.Red, 3)) {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.DrawEllipse(pen, cx - 14, cy - 14, 28, 28);
@@ -170,7 +291,8 @@ public static class Desk {
       }
       // A recording keeps hundreds of frames, which as PNG would run to hundreds of megabytes.
       picture.Save(file, file.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ? ImageFormat.Jpeg : ImageFormat.Png);
-      return new DeskShot { width = ow, height = oh, clientWidth = full.Width, clientHeight = full.Height, print = Print(picture), left = left, top = top };
+      // What the agent is told the window is: the original's size, so its pixels on the picture map back whatever the cap did.
+      return new DeskShot { width = ow, height = oh, clientWidth = srcW, clientHeight = srcH, print = Print(picture), left = left, top = top, unstable = unstable, ocrFile = ocrFile, ms = (int)clock.ElapsedMilliseconds, scale = k * scale, regionX = (int)Math.Round(part.X / k), regionY = (int)Math.Round(part.Y / k) };
     }
   }
 
@@ -351,11 +473,12 @@ public static class Desk {
     // itself in front holds it; a key event with no key (code 0) makes this one that process without typing anything.
     keybd_event(0, 0, 0, UIntPtr.Zero);
     keybd_event(0, 0, 2, UIntPtr.Zero);
+    Takeover.Injected();
     try { SetForegroundWindow(to); } finally { if (joined) AttachThreadInput(me, thread, false); }
     return GetForegroundWindow() == to;
   }
 
-  static void Send(INPUT input) { SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT))); }
+  static void Send(INPUT input) { Takeover.Injected(); SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT))); }
   static void MouseAt(int x, int y) {
     int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
     var move = new INPUT { type = 0 };
@@ -446,6 +569,503 @@ public static class Desk {
     return "opened";
   }
 }
+
+/**
+ * The interface elements of one window through UI Automation, read only: buttons, boxes and lines of text with their
+ * places on the screen, so the agent can name what to act on instead of guessing from pixels. The whole tree comes
+ * from one FindAll on a worker thread, so a window that answers slowly holds the helper no longer than the budget;
+ * Chromium builds its tree only once something asks, so an empty answer is asked again. Each snapshot is kept under
+ * an id with its elements' runtime ids, which is how a later step finds an element again.
+ */
+public static class Tree {
+  const int KEEP = 8;
+  [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+
+  class Found {
+    public AutomationElement element; public ControlType type; public string name; public TreeRect rect; public int[] runtimeId; public string automationId;
+    public bool offscreen, enabled, password, invoke, toggle, select, expand, edit; public string value;
+    public bool Interactive { get { return (enabled && (invoke || toggle || select || expand || edit)) || Listed(type); } }
+    public string Actions {
+      get {
+        var acts = new List<string>();
+        if (invoke) acts.Add("Invoke"); if (toggle) acts.Add("Toggle"); if (select) acts.Add("Select"); if (expand) acts.Add("Expand"); if (edit) acts.Add("Value");
+        return string.Join(",", acts.ToArray());
+      }
+    }
+  }
+
+  /** The walk, on its own MTA thread since UI Automation is best called from one; the caller takes the lists under `gate` when the budget runs out. */
+  class Walk {
+    public object gate = new object();
+    public ManualResetEventSlim done = new ManualResetEventSlim(false);
+    public List<Found> shown = new List<Found>(), hidden = new List<Found>(), text = new List<Found>();
+    public Stopwatch clock = Stopwatch.StartNew();
+    public int scanned; public bool walked, cut; public Exception error;
+    public IntPtr window; public int maxNodes, budget, timeoutMs;
+    public Walk(IntPtr window, int maxNodes, int budget, int timeoutMs) { this.window = window; this.maxNodes = maxNodes; this.budget = budget; this.timeoutMs = timeoutMs; }
+
+    public void Run() {
+      try {
+        using (Request().Activate()) {
+          var root = AutomationElement.FromHandle(window);
+          var all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+          if (all.Count == 0) { Thread.Sleep(300); all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+          if (all.Count == 0) {
+            Levelled(root);
+          } else {
+            for (int i = 0; i < all.Count; i++) {
+              if (i >= maxNodes) { cut = true; break; }
+              lock (gate) { scanned = i + 1; }
+              Add(Describe(all[i]));
+            }
+          }
+          lock (gate) { walked = true; }
+          // What an editable box holds is read last and only for what is listed: it is a call per box, and never a password's.
+          var listed = new List<Found>();
+          lock (gate) { listed.AddRange(shown); listed.AddRange(hidden); listed.AddRange(text); }
+          if (listed.Count > budget) listed.RemoveRange(budget, listed.Count - budget);
+          foreach (var found in listed) {
+            if (clock.ElapsedMilliseconds >= timeoutMs) break;
+            if (found.edit && !found.password) found.value = ReadValue(found.element, 60);
+          }
+        }
+      } catch (Exception e) { error = e; }
+      finally { done.Set(); }
+    }
+
+    void Add(Found found) { if (found == null) return; lock (gate) { (found.Interactive ? (found.offscreen ? hidden : shown) : text).Add(found); } }
+
+    /** Breadth-first through the control view, for a window that answers navigation but not Find. */
+    void Levelled(AutomationElement root) {
+      var walker = TreeWalker.ControlViewWalker;
+      var queue = new Queue<AutomationElement>(); queue.Enqueue(root);
+      while (queue.Count > 0) {
+        var element = queue.Dequeue();
+        var child = walker.GetFirstChild(element);
+        while (child != null) {
+          if (scanned >= maxNodes) { cut = true; return; }
+          lock (gate) { scanned++; }
+          Add(Describe(child));
+          queue.Enqueue(child);
+          child = walker.GetNextSibling(child);
+        }
+      }
+    }
+  }
+
+  /** A kept snapshot: what it was of, and for every listed element the id UI Automation gave it and where it was, in screen pixels. */
+  class Entry { public TreeKept meta; public Dictionary<int, int[]> ids; public Dictionary<int, int[]> rects; }
+  static object gate = new object();
+  static int counter;
+  static Dictionary<string, Entry> kept = new Dictionary<string, Entry>();
+  static List<string> order = new List<string>();
+
+  /**
+   * The elements of window `hwnd`: up to `timeoutMs` of walking over `maxNodes` nodes, listing at most `budget` of them, what can be
+   * acted on first (on the screen, then off it), then lines of text. `rect` is the client area, the extent of a screenshot, in screen
+   * pixels; every element's rect is in screen pixels too.
+   */
+  public static TreeSnap Snapshot(long hwnd, int budget, int maxNodes, int timeoutMs) {
+    var window = new IntPtr(hwnd);
+    if (!IsWindow(window)) throw new Exception("window " + hwnd + " is gone");
+    if (budget < 1) budget = 1;
+    if (maxNodes < 1) maxNodes = 1;
+    if (timeoutMs < 1) timeoutMs = 1;
+    uint pid; GetWindowThreadProcessId(window, out pid);
+    var text = new StringBuilder(512); GetWindowText(window, text, 512);
+    RECT c, f; POINT at = new POINT();
+    GetClientRect(window, out c); ClientToScreen(window, ref at); GetWindowRect(window, out f);
+    var walk = new Walk(window, maxNodes, budget, timeoutMs);
+    var thread = new Thread(walk.Run) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.MTA);
+    thread.Start();
+    walk.done.Wait(Math.Max(0, timeoutMs - (int)walk.clock.ElapsedMilliseconds));
+    var listed = new List<Found>();
+    bool walked, cut;
+    lock (walk.gate) {
+      listed.AddRange(walk.shown); listed.AddRange(walk.hidden); listed.AddRange(walk.text);
+      walked = walk.walked; cut = walk.cut;
+    }
+    if (walk.done.IsSet && walk.error != null) throw new Exception("snapshot: " + walk.error.GetType().Name + ": " + walk.error.Message + " at " + Frame(walk.error));
+    var snap = new TreeSnap {
+      snapshot = "", hwnd = hwnd, pid = pid, title = text.ToString(),
+      rect = new TreeRect { x = at.X, y = at.Y, w = c.R, h = c.B }, frame = new TreeRect { x = f.L, y = f.T, w = f.R - f.L, h = f.B - f.T },
+      scanned = walk.scanned, found = listed.Count, truncated = !walked || cut || listed.Count > budget, elements = new TreeNode[0]
+    };
+    if (listed.Count > budget) listed.RemoveRange(budget, listed.Count - budget);
+    var nodes = new List<TreeNode>();
+    for (int i = 0; i < listed.Count; i++) {
+      var hit = listed[i];
+      nodes.Add(new TreeNode {
+        n = i + 1, role = hit.type.ProgrammaticName.Replace("ControlType.", ""), name = hit.name, value = hit.value, rect = hit.rect, actions = hit.Actions,
+        password = hit.password, offscreen = hit.offscreen, enabled = hit.enabled, runtimeId = hit.runtimeId, automationId = hit.automationId
+      });
+    }
+    snap.elements = nodes.ToArray();
+    lock (gate) { snap.snapshot = "s" + (++counter); }
+    Remember(snap);
+    return snap;
+  }
+
+  /** The snapshots still kept, oldest first: their ids and what they were of, without the content. */
+  public static TreeKept[] Registry() {
+    lock (gate) { var list = new List<TreeKept>(); foreach (var id in order) list.Add(kept[id].meta); return list.ToArray(); }
+  }
+
+  static void Remember(TreeSnap snap) {
+    lock (gate) {
+      var entry = new Entry {
+        meta = new TreeKept { id = snap.snapshot, hwnd = snap.hwnd, pid = snap.pid, title = snap.title, createdAt = DateTime.UtcNow.ToString("o"), elements = snap.elements.Length },
+        ids = new Dictionary<int, int[]>(), rects = new Dictionary<int, int[]>()
+      };
+      foreach (var node in snap.elements) if (node.runtimeId != null) {
+        entry.ids[node.n] = node.runtimeId;
+        entry.rects[node.n] = new[] { node.rect.x, node.rect.y, node.rect.w, node.rect.h };
+      }
+      kept[snap.snapshot] = entry; order.Add(snap.snapshot);
+      while (order.Count > KEEP) { kept.Remove(order[0]); order.RemoveAt(0); }
+    }
+  }
+
+  static Entry Kept(string snapshotId) {
+    lock (gate) { Entry entry; if (!string.IsNullOrEmpty(snapshotId) && kept.TryGetValue(snapshotId, out entry)) return entry; }
+    throw new Exception("STALE_SNAPSHOT: " + snapshotId + " is not kept (only the last " + KEEP + " snapshots are); snapshot again");
+  }
+
+  /** The lookup of one element by the id UI Automation gave it, on its own MTA thread as the walk is: a busy window may take a moment to answer, so the caller waits a bounded time. */
+  class Seek {
+    public ManualResetEventSlim done = new ManualResetEventSlim(false);
+    public AutomationElement element; public Exception error;
+    public IntPtr window; public int[] runtimeId; public int tries;
+    public Seek(IntPtr window, int[] runtimeId, int tries) { this.window = window; this.runtimeId = runtimeId; this.tries = tries; }
+    public void Run() {
+      try {
+        using (Request().Activate()) {
+          var root = AutomationElement.FromHandle(window);
+          var condition = new PropertyCondition(AutomationElement.RuntimeIdProperty, runtimeId);
+          for (var i = 0; i < tries; i++) {
+            element = root.FindFirst(TreeScope.Descendants, condition);
+            if (element != null) break;
+            if (i + 1 < tries) Thread.Sleep(100);
+          }
+        }
+      } catch (Exception e) { error = e; }
+      finally { done.Set(); }
+    }
+  }
+
+  /** One pattern call, on its own MTA thread: a provider may block in Invoke for as long as what it opened (a menu, a dialog) is up, and the caller must not wait for that. */
+  class Act {
+    public ManualResetEventSlim done = new ManualResetEventSlim(false);
+    public AutomationElement element; public string pattern; public Exception error;
+    public Act(AutomationElement element) { this.element = element; }
+    public void Run() {
+      try {
+        if (Flag(element, AutomationElement.IsInvokePatternAvailableProperty)) { ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke(); pattern = "Invoke"; }
+        else if (Flag(element, AutomationElement.IsTogglePatternAvailableProperty)) { ((TogglePattern)element.GetCurrentPattern(TogglePattern.Pattern)).Toggle(); pattern = "Toggle"; }
+        else if (Flag(element, AutomationElement.IsSelectionItemPatternAvailableProperty)) { ((SelectionItemPattern)element.GetCurrentPattern(SelectionItemPattern.Pattern)).Select(); pattern = "Select"; }
+        else if (Flag(element, AutomationElement.IsExpandCollapsePatternAvailableProperty)) { ((ExpandCollapsePattern)element.GetCurrentPattern(ExpandCollapsePattern.Pattern)).Expand(); pattern = "Expand"; }
+      } catch (Exception e) { error = e; }
+      finally { done.Set(); }
+    }
+  }
+
+  class Spot { public TreeHit hit; public AutomationElement element; }
+
+  /**
+   * Element `n` of a kept snapshot, found again by its UI Automation id: where it is now, in the client area as in the snapshot, and
+   * whether it moved 4 px or more since. `found` is false when the element is gone, which the agent reads as a stale reference.
+   */
+  static Spot Locate(TreeKept meta, int n, int[] runtimeId, int[] was, int timeoutMs) {
+    var gone = new TreeHit { found = false, snapshot = meta.id, n = n, hwnd = meta.hwnd, why = "gone" };
+    var window = new IntPtr(meta.hwnd);
+    if (!IsWindow(window)) return new Spot { hit = gone };
+    if (timeoutMs < 1) timeoutMs = 1000;
+    var seek = new Seek(window, runtimeId, 3);
+    var thread = new Thread(seek.Run) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.MTA);
+    thread.Start();
+    seek.done.Wait(timeoutMs);
+    if (!seek.done.IsSet) throw new Exception("resolve: timed out after " + timeoutMs + " ms");
+    if (seek.error != null) throw new Exception("resolve: " + seek.error.GetType().Name + ": " + seek.error.Message + " at " + Frame(seek.error));
+    if (seek.element == null) return new Spot { hit = gone };
+    var found = Describe(seek.element);
+    if (found == null) return new Spot { hit = gone };
+    RECT c; POINT at = new POINT();
+    GetClientRect(window, out c); ClientToScreen(window, ref at);
+    var hit = new TreeHit {
+      found = true, snapshot = meta.id, n = n, hwnd = meta.hwnd, role = found.type.ProgrammaticName.Replace("ControlType.", ""), name = found.name,
+      rect = new TreeRect { x = found.rect.x - at.X, y = found.rect.y - at.Y, w = found.rect.w, h = found.rect.h },
+      origin = new TreeRect { x = at.X, y = at.Y, w = c.R, h = c.B },
+      offscreen = found.offscreen, enabled = found.enabled, password = found.password, actions = found.Actions,
+      moved = was != null && (Math.Abs(was[0] - found.rect.x) >= 4 || Math.Abs(was[1] - found.rect.y) >= 4)
+    };
+    return new Spot { hit = hit, element = seek.element };
+  }
+
+  /** Element `n` of kept snapshot `snapshotId` as it is now, for a click at its place; an unknown snapshot is an error, since nothing can be looked up at all. */
+  public static TreeHit Resolve(string snapshotId, int n, int timeoutMs) {
+    var entry = Kept(snapshotId);
+    int[] runtimeId, was;
+    lock (gate) {
+      if (!entry.ids.TryGetValue(n, out runtimeId)) return new TreeHit { found = false, why = "missing", snapshot = snapshotId, n = n, hwnd = entry.meta.hwnd };
+      entry.rects.TryGetValue(n, out was);
+    }
+    return Locate(entry.meta, n, runtimeId, was, timeoutMs).hit;
+  }
+
+  /**
+   * Element `n` of kept snapshot `snapshotId`, acted on through UI Automation itself where it offers a pattern: Invoke, else Toggle,
+   * else Select, else Expand. No input is sent and the window need not be in front. Nothing is done on a password box, or on what is
+   * disabled or off the screen; `delivery` is null when no pattern was used, so that the caller goes on to click it. `pending` says the
+   * provider was still busy when the time ran out, which happens when what it opened is still up: the action was delivered all the same.
+   */
+  public static TreeAct InvokePatternFirst(string snapshotId, int n, int timeoutMs) {
+    var entry = Kept(snapshotId);
+    int[] runtimeId, was;
+    lock (gate) {
+      if (!entry.ids.TryGetValue(n, out runtimeId)) return new TreeAct { found = false, why = "missing" };
+      entry.rects.TryGetValue(n, out was);
+    }
+    var spot = Locate(entry.meta, n, runtimeId, was, timeoutMs);
+    if (!spot.hit.found) return new TreeAct { found = false, why = spot.hit.why };
+    if (spot.hit.password) throw new Exception("refusing: #" + n + " is a password box");
+    if (!spot.hit.enabled) throw new Exception("refusing: #" + n + " is disabled");
+    if (spot.hit.offscreen) throw new Exception("refusing: #" + n + " is off the screen");
+    if (timeoutMs < 1) timeoutMs = 2000;
+    var act = new Act(spot.element);
+    var thread = new Thread(act.Run) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.MTA);
+    thread.Start();
+    act.done.Wait(timeoutMs);
+    if (!act.done.IsSet) return new TreeAct { delivery = "uia", pending = true, found = true };
+    if (act.error != null) return new TreeAct { found = true, error = act.error.GetType().Name + ": " + act.error.Message };
+    return new TreeAct { delivery = act.pattern == null ? null : "uia", pattern = act.pattern, found = true };
+  }
+
+  /** Everything an element is read by, fetched with the walk itself so that no second call per element is needed. */
+  static CacheRequest Request() {
+    var request = new CacheRequest();
+    request.TreeScope = TreeScope.Element;
+    foreach (var property in new AutomationProperty[] {
+      AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty, AutomationElement.IsEnabledProperty,
+      AutomationElement.IsOffscreenProperty, AutomationElement.IsPasswordProperty, AutomationElement.RuntimeIdProperty, AutomationElement.AutomationIdProperty,
+      AutomationElement.IsInvokePatternAvailableProperty, AutomationElement.IsTogglePatternAvailableProperty, AutomationElement.IsSelectionItemPatternAvailableProperty,
+      AutomationElement.IsExpandCollapsePatternAvailableProperty, AutomationElement.IsValuePatternAvailableProperty }) request.Add(property);
+    return request;
+  }
+
+  static bool Listed(ControlType type) {
+    if (type == null) return false;
+    return type == ControlType.Button || type == ControlType.Hyperlink || type == ControlType.MenuItem || type == ControlType.ListItem
+      || type == ControlType.CheckBox || type == ControlType.RadioButton || type == ControlType.ComboBox || type == ControlType.TabItem
+      || type == ControlType.Edit || type == ControlType.TreeItem || type == ControlType.DataItem || type == ControlType.Document
+      || type == ControlType.ToolBar || type == ControlType.Slider || type == ControlType.Spinner;
+  }
+  static bool Flag(AutomationElement element, AutomationProperty property) { object value = element.GetCachedPropertyValue(property, false); return value is bool && (bool)value; }
+  /** The id UI Automation hands an element for as long as it lives; it has no typed cached accessor, so it is fetched by its property. */
+  static int[] Runtime(AutomationElement element) {
+    try { var id = element.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty, false) as int[]; if (id != null) return id; } catch (Exception) { }
+    try { return element.GetRuntimeId(); } catch (Exception) { return null; }
+  }
+  static string Squash(string text) { return text == null ? "" : System.Text.RegularExpressions.Regex.Replace(text, @"\s+", " ").Trim(); }
+  /** Where in this class an exception was raised, by its first stack frame: which method, for the agent's and our own reading. */
+  static string Frame(Exception error) {
+    if (error == null || error.StackTrace == null) return "?";
+    foreach (var line in error.StackTrace.Split('\n')) {
+      var at = line.IndexOf(" in Tree+");
+      if (at < 0) at = line.IndexOf(" in Tree.");
+      if (at > 0) { var start = line.IndexOf("at ") + 3; return line.Substring(start, at - start).Trim(); }
+    }
+    return error.StackTrace.Split('\n')[0].Trim();
+  }
+  /** Name and value are clipped to one short line; the file is read as ASCII by Windows PowerShell, so no ellipsis here. */
+  static string Clip(string text, int max) { return text.Length <= max ? text : text.Substring(0, max - 3) + "..."; }
+
+  /** One element as it is listed, or nothing when it has no place on the screen or is neither anything to act on nor text. */
+  static Found Describe(AutomationElement element) {
+    try {
+      var place = element.Cached.BoundingRectangle;
+      if (place.IsEmpty || double.IsNaN(place.Left) || double.IsInfinity(place.Left) || place.Width <= 0 || place.Height <= 0) return null;
+      var found = new Found();
+      found.element = element; found.type = element.Cached.ControlType ?? ControlType.Custom; found.name = Clip(Squash(element.Cached.Name), 80);
+      found.rect = new TreeRect { x = (int)Math.Round(place.Left), y = (int)Math.Round(place.Top), w = (int)Math.Round(place.Width), h = (int)Math.Round(place.Height) };
+      found.offscreen = element.Cached.IsOffscreen; found.enabled = element.Cached.IsEnabled; found.password = element.Cached.IsPassword;
+      found.runtimeId = Runtime(element); found.automationId = element.Cached.AutomationId;
+      found.invoke = Flag(element, AutomationElement.IsInvokePatternAvailableProperty); found.toggle = Flag(element, AutomationElement.IsTogglePatternAvailableProperty);
+      found.select = Flag(element, AutomationElement.IsSelectionItemPatternAvailableProperty); found.expand = Flag(element, AutomationElement.IsExpandCollapsePatternAvailableProperty);
+      found.edit = Flag(element, AutomationElement.IsValuePatternAvailableProperty);
+      if (!found.Interactive && found.type != ControlType.Text) return null;
+      return found;
+    } catch (ElementNotAvailableException) { return null; } catch (InvalidOperationException) { return null; }
+  }
+
+  /** What an editable box holds; nothing when it cannot be read, which a box that went away or refuses cannot. */
+  static string ReadValue(AutomationElement element, int max) {
+    try {
+      var pattern = element.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+      if (pattern == null) return null;
+      return Clip(Squash(pattern.Current.Value), max);
+    } catch (Exception) { return null; }
+  }
+}
+
+/** The watch for the user taking the computer back while the agent works (ops takeover, takeoverStatus, takeoverReset). */
+public static class Takeover {
+  /**
+   * A thread of its own holds two low-level hooks, which see every mouse and key event on the system before any window
+   * does. An event a program sent carries the injected flag; in foreground mode that is the agent's own SendInput, never
+   * the user, so those are only counted. What the user did since arming is counted, and arming starts the count over.
+   * Each event's cost inside the hook is timed and the last thousand kept, since a slow hook is dropped by the system.
+   * Without the hooks (the thread got no message pump, or Windows would not allow it) the system's last-input time is
+   * read instead; that time moves for the agent's own injected input too, so in that mode an input counts as the user's
+   * only when it came after arming and more than 300 ms after the agent's last injection (marked by Injected). Its kind
+   * is then guessed from whether the cursor moved since arming.
+   */
+  const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14, Kept = 1000;
+  const uint LLKHF_INJECTED = 0x10, LLMHF_INJECTED = 0x01;
+  public const int OwnGraceMs = 300;
+
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr hwnd; public uint message; public UIntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; }
+  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize, dwTime; }
+  delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+
+  [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr module, uint thread);
+  [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+  [DllImport("user32.dll")] static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
+  [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG msg);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr DispatchMessage(ref MSG msg);
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+  [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT point);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+
+  public class HookInfo { public bool installed { get; set; } public string mode { get; set; } public long events { get; set; } public long ignored { get; set; } public double avgMicros { get; set; } public double maxMicros { get; set; } }
+  public class ArmInfo { public bool armed { get; set; } public long since { get; set; } public long userInputCount { get; set; } public string lastKind { get; set; } public long lastUserInputAt { get; set; } public HookInfo hook { get; set; } }
+  public class StatusInfo { public bool armed { get; set; } public bool tookOver { get; set; } public long userInputCount { get; set; } public string lastKind { get; set; } public long msAgo { get; set; } }
+
+  static readonly object gate = new object();
+  static readonly ManualResetEvent ready = new ManualResetEvent(false);
+  static readonly long[] costs = new long[Kept];
+  static HookProc keyboardProc, mouseProc;
+  static IntPtr keyboard, mouse;
+  static bool installed, tried, armed, seen;
+  static int since, lastAt, ownAt, ownX, ownY, head, kept;
+  static long count, events, ignored;
+  static string lastKind;
+
+  static void Watch() {
+    keyboard = SetWindowsHookEx(WH_KEYBOARD_LL, keyboardProc, GetModuleHandle(null), 0);
+    mouse = SetWindowsHookEx(WH_MOUSE_LL, mouseProc, GetModuleHandle(null), 0);
+    lock (gate) { installed = keyboard != IntPtr.Zero && mouse != IntPtr.Zero; ready.Set(); }
+    if (!installed) return;
+    // The hooks are called from this thread while it fetches messages, so it pumps until the process ends.
+    MSG msg;
+    while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref msg); DispatchMessage(ref msg); }
+    if (keyboard != IntPtr.Zero) UnhookWindowsHookEx(keyboard);
+    if (mouse != IntPtr.Zero) UnhookWindowsHookEx(mouse);
+    lock (gate) { keyboard = IntPtr.Zero; mouse = IntPtr.Zero; installed = false; }
+  }
+
+  static void EnsureHook() {
+    lock (gate) { if (tried) return; tried = true; }
+    keyboardProc = OnKey; mouseProc = OnMouse;
+    var thread = new Thread(Watch) { IsBackground = true, Name = "takeover" };
+    thread.Start();
+    ready.WaitOne(5000);
+  }
+
+  static IntPtr OnKey(int code, IntPtr w, IntPtr l) {
+    if (code < 0) return CallNextHookEx(keyboard, code, w, l);
+    long start = Stopwatch.GetTimestamp();
+    lock (gate) {
+      events++;
+      // KBDLLHOOKSTRUCT.flags sits at offset 8; LLKHF_INJECTED means a program sent it, which here is the agent.
+      if (((uint)Marshal.ReadInt32(l, 8) & LLKHF_INJECTED) != 0) ignored++; else User("keyboard");
+      Cost(start);
+    }
+    return CallNextHookEx(keyboard, code, w, l);
+  }
+
+  static IntPtr OnMouse(int code, IntPtr w, IntPtr l) {
+    if (code < 0) return CallNextHookEx(mouse, code, w, l);
+    long start = Stopwatch.GetTimestamp();
+    lock (gate) {
+      events++;
+      // MSLLHOOKSTRUCT.flags sits at offset 12, after the point and the wheel data; LLMHF_INJECTED is the same story.
+      if (((uint)Marshal.ReadInt32(l, 12) & LLMHF_INJECTED) != 0) ignored++; else User("mouse");
+      Cost(start);
+    }
+    return CallNextHookEx(mouse, code, w, l);
+  }
+
+  static void User(string kind) {
+    lastAt = Environment.TickCount; seen = true; lastKind = kind;
+    if (armed) count++;
+  }
+
+  static void Cost(long start) {
+    costs[head] = Stopwatch.GetTimestamp() - start;
+    head = (head + 1) % Kept; if (kept < Kept) kept++;
+  }
+
+  static HookInfo Hooked() {
+    var hook = new HookInfo { installed = installed, mode = installed ? "hook" : "poll", events = events, ignored = ignored };
+    long sum = 0, top = 0;
+    for (int i = 0; i < kept; i++) { var cost = costs[i]; sum += cost; if (cost > top) top = cost; }
+    double micros = (double)Stopwatch.Frequency / 1000000.0;
+    if (kept > 0) { hook.avgMicros = Math.Round(sum / micros / kept, 2); hook.maxMicros = Math.Round(top / micros, 2); }
+    return hook;
+  }
+
+  /** Arms or disarms; arming starts the count of the user's input over, from now. */
+  public static ArmInfo Arm(bool on) {
+    EnsureHook();
+    lock (gate) {
+      armed = on; since = Environment.TickCount; count = 0;
+      POINT point; GetCursorPos(out point);
+      if (on) { ownX = point.X; ownY = point.Y; } else { seen = false; lastAt = 0; lastKind = null; }
+      return new ArmInfo { armed = armed, since = since, userInputCount = 0, lastKind = lastKind, lastUserInputAt = seen ? lastAt : 0, hook = Hooked() };
+    }
+  }
+
+  /** Disarms and forgets what was seen; the next arming starts clean. */
+  public static ArmInfo Reset() { return Arm(false); }
+
+  /** Whether the user touched mouse or keyboard since arming, and how long ago. */
+  public static StatusInfo Status() {
+    lock (gate) {
+      int now = Environment.TickCount;
+      var status = new StatusInfo { armed = armed, userInputCount = count, lastKind = lastKind, msAgo = -1 };
+      if (installed) {
+        if (armed && count > 0) { status.tookOver = true; status.msAgo = now - lastAt; }
+        return status;
+      }
+      // No hooks: the system's last input, which the agent's own injected input moves as well.
+      var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+      if (!armed || !GetLastInputInfo(ref info)) return status;
+      int last = (int)info.dwTime;
+      if (last - since <= 0 || (ownAt != 0 && last - ownAt <= OwnGraceMs)) return status;
+      status.tookOver = true; status.userInputCount = 1; status.msAgo = now - last;
+      POINT point; GetCursorPos(out point);
+      status.lastKind = point.X != ownX || point.Y != ownY ? "mouse" : "keyboard";
+      return status;
+    }
+  }
+
+  /** Called by every injection the agent makes, so the fallback can tell its own input from the user's. */
+  public static void Injected() {
+    lock (gate) { ownAt = Environment.TickCount; POINT point; GetCursorPos(out point); ownX = point.X; ownY = point.Y; }
+  }
+}
 '@
 
 [Desk]::Aware()
@@ -470,7 +1090,7 @@ $listener = $null
 $asTask = $null
 function Await($operation, $type) {
   $task = $asTask.MakeGenericMethod($type).Invoke($null, @($operation))
-  if (-not $task.Wait(15000)) { throw 'the notification listener did not answer' }
+  if (-not $task.Wait(15000)) { throw 'a Windows Runtime call did not answer in time' }
   return $task.Result
 }
 function Notifications {
@@ -493,6 +1113,51 @@ function Notifications {
     @{ id = [long]$one.Id; app = $app; appId = $appId; at = $one.CreationTime.UtcDateTime.ToString('o'); texts = @($texts) }
   }
   return @{ notifications = @($list) }
+}
+
+# Text on a picture, read by Windows' own recognizer (Windows Runtime): loaded on first use like the notification
+# listener, so a machine without the engine still gets every other picture. Chinese is asked for when Windows has
+# it, else the user's own languages; the original pixels are what it reads, so what it finds is in original pixels.
+$ocrLoaded = $false
+$ocrEngine = $null
+function OcrInit {
+  if ($script:ocrLoaded) { return }
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+  $script:asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+  # The languages Windows can read here; zh-Hans when it is among them, else whatever the user writes in.
+  $languages = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag })
+  $engine = $null
+  if ($languages -contains 'zh-Hans') { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('zh-Hans')) }
+  if ($null -eq $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+  if ($null -eq $engine) { throw "no OCR language on this machine (has: $($languages -join ', '))" }
+  $script:ocrEngine = $engine
+  $script:ocrLanguages = $languages
+  $script:ocrLoaded = $true
+}
+function OcrLines($file) {
+  OcrInit
+  $stream = $null
+  try {
+    $storage = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($file)) ([Windows.Storage.StorageFile])
+    $stream = Await ($storage.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $result = Await ($script:ocrEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $lines = foreach ($line in $result.Lines) {
+      # The line's box is the spread of its words; what is told is the center of it, in original pixels.
+      $left = [double]::MaxValue; $top = [double]::MaxValue; $right = [double]::MinValue; $bottom = [double]::MinValue
+      foreach ($word in $line.Words) { $r = $word.BoundingRect; if ($r.X -lt $left) { $left = $r.X }; if ($r.Y -lt $top) { $top = $r.Y }; if (($r.X + $r.Width) -gt $right) { $right = $r.X + $r.Width }; if (($r.Y + $r.Height) -gt $bottom) { $bottom = $r.Y + $r.Height } }
+      if ($right -lt $left) { continue }
+      @{ text = [string]$line.Text; cx = [int](($left + $right) / 2); cy = [int](($top + $bottom) / 2) }
+    }
+    return @{ lines = @($lines); language = $script:ocrEngine.RecognizerLanguage.LanguageTag }
+  } finally { if ($null -ne $stream) { $stream.Dispose() } }
 }
 
 # What the user sees while the agent works: a capsule at the top of the screen and a soft glow around the window the agent
@@ -818,12 +1483,36 @@ public static class Flash {
   return @{ flashes = @([Flash]::Take()) }
 }
 
+# A picture the helper took, with its text read when it was asked for: the recognizer's failure never loses the picture,
+# it is told as ocrError instead. (No backticks here: outside a here-string one escapes the line's end in PowerShell 5.1.)
+function Decorate($shot, $a) {
+  if ($shot -and $a.ocr -eq $true -and $shot.ocrFile) {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+      $read = OcrLines $shot.ocrFile
+      # The recognizer works on the original pixels; the agent clicks with picture pixels, so each center is moved the same way the picture was.
+      $k = [double]$shot.scale; if ($k -le 0) { $k = 1 }
+      $ox = [int]$shot.regionX; $oy = [int]$shot.regionY
+      $shot.ocr = @($read.lines | ForEach-Object { @{ text = $_.text; cx = [int](($_.cx - $ox) * $k); cy = [int](($_.cy - $oy) * $k) } })
+      $shot.ocrLanguage = $read.language
+    }
+    catch { $shot.ocr = @(); $shot.ocrError = $_.Exception.Message }
+    $shot.ocrMs = [int]$clock.ElapsedMilliseconds
+    Remove-Item -LiteralPath $shot.ocrFile -Force -ErrorAction SilentlyContinue
+    $shot.ocrFile = $null
+  } elseif ($shot) { $shot.ocrFile = $null }
+  return $shot
+}
+
 function Run($op, $a) {
   switch ($op) {
     'windows' { return @{ windows = @([Desk]::Windows()); foreground = [Desk]::Foreground() } }
     'apps' { return @{ apps = @(Get-StartApps | ForEach-Object { @{ name = $_.Name; appId = $_.AppID } }) } }
     'launch' { Start-Process "shell:AppsFolder\$($a.appId)"; return @{} }
-    'shot' { return [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
+    'shot' {
+      $shot = [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY, [int]$a.capW, [int]$a.capH, [bool]$a.grid, [bool]$a.ocr)
+      return (Decorate $shot $a)
+    }
     'click' { [Desk]::Click([long]$a.hwnd, [int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }
     'scroll' { [Desk]::Scroll([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.up, [int]$a.right); return @{} }
     'type' { [Desk]::Type([long]$a.hwnd, [string]$a.text); return @{} }
@@ -832,7 +1521,10 @@ function Run($op, $a) {
     'refocus' { return @{ refocused = [Desk]::Refocus([long]$a.hwnd) } }
     'tray' { return @{ result = [Desk]::Tray([string]$a.name); cursor = [Desk]::Cursor() } }
     'cursor' { return @{ cursor = [Desk]::Cursor() } }
-    'screen' { return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
+    'screen' {
+      $shot = [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY, [int]$a.capW, [int]$a.capH, [bool]$a.grid, [bool]$a.ocr)
+      return (Decorate $shot $a)
+    }
     'drag' { [Desk]::Drag([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.x2, [int]$a.y2, [bool]$a.right, [int]$a.hold); return @{} }
     'rdrag' { [Desk]::RealDrag([int]$a.x, [int]$a.y, [int]$a.x2, [int]$a.y2, [bool]$a.right, [int]$a.hold); return @{} }
     'rclick' { [Desk]::RealClick([int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }
@@ -843,6 +1535,13 @@ function Run($op, $a) {
     'sheet' { return [Desk]::Sheet([string[]]@($a.files), [string[]]@($a.labels), [string]$a.file, [int]$a.columns, [int]$a.tile) }
     'notifications' { return Notifications }
     'flashes' { return Flashes }
+    'snapshot' { return [Tree]::Snapshot([long]$a.hwnd, [int]$a.budget, [int]$a.maxNodes, [int]$a.timeoutMs) }
+    'snapshotRegistry' { return @{ snapshots = @([Tree]::Registry()); kept = 8 } }
+    'takeover' { return [Takeover]::Arm([bool]$a.arm) }
+    'takeoverStatus' { return [Takeover]::Status() }
+    'takeoverReset' { return [Takeover]::Reset() }
+    'resolve' { return [Tree]::Resolve([string]$a.snapshot, [int]$a.n, [int]$a.timeoutMs) }
+    'invoke' { return [Tree]::InvokePatternFirst([string]$a.snapshot, [int]$a.n, [int]$a.timeoutMs) }
     default { throw "unknown op $op" }
   }
 }

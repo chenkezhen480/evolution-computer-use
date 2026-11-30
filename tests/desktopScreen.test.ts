@@ -34,7 +34,7 @@ test('foreground mode sees the whole screen and acts with the real mouse and key
   const screen = createScreen({ hands: h.hands, eyes: h.eyes, settleMs: 0, lingerMs: 20, companion: () => '鲸鲸' });
   await assert.rejects(screen.act({ action: 'click', x: 1, y: 1 }), /还没看过屏幕：先 desktop shot/);
   const shot = await screen.act({ action: 'shot' });
-  assert.match(shot.text, /^整个屏幕的截图附在结果里（1280×800）/);
+  assert.match(shot.text, /^整个屏幕的截图附在结果里（截图 1280×800，原图 2560×1600）/);
   await screen.act({ action: 'click', x: 640, y: 400, double: true });
   assert.deepEqual(h.by('hands').find(([op]) => op === 'rclick')?.[1], { x: -1280, y: 800, right: false, count: 2, hold: 0 }, 'picture pixels doubled, from the screen\'s own left edge');
   assert.equal(h.by('hands').filter(([op]) => op === 'screen').at(-1)?.[1].markX, 1280, 'the red circle is drawn on the picture, not the screen');
@@ -50,6 +50,24 @@ test('foreground mode sees the whole screen and acts with the real mouse and key
   assert.ok(h.by('eyes').every(([op]) => op === 'windows' || op === 'apps' || op === 'launch' || op === 'tray'), 'the ordinary helper never sends input');
   const signs = h.by('hands').filter(([op]) => op === 'sign').map(([, args]) => args);
   assert.deepEqual(signs[0], { show: true, hwnd: 0, text: '鲸鲸正在操作', hint: '连按两下 Esc 停下', stop: '停下', stopped: '已停下' }, 'the sign is over the whole screen');
+});
+
+test('typing or pressing into the foreground is refused while the foreground is the harness\'s own window, unless insisted or aimed', async () => {
+  const harness = { hwnd: 1, owner: 0, pid: 3568, exe: 'electron', title: 'DSH 引擎 · 淋雨家的工作台', minimized: false, width: 2880, height: 1704 };
+  const h = helpers([harness, GAME]);
+  const screen = createScreen({ hands: h.hands, eyes: h.eyes, settleMs: 0, lingerMs: 20 });
+  await screen.act({ action: 'shot' });
+  await assert.rejects(screen.act({ action: 'type', text: '你好' }), /前台窗口是 DeepSeek Harness 自己的窗口（DSH 引擎 · 淋雨家的工作台），不往这里打字/);
+  await assert.rejects(screen.act({ action: 'press', key: 'enter' }), /前台窗口是 DeepSeek Harness 自己的窗口/);
+  assert.equal(h.by('hands').filter(([op]) => op === 'rtype' || op === 'rkey').length, 0, 'nothing was typed or pressed');
+  await screen.act({ action: 'type', text: '你好', insist: true });
+  await screen.act({ action: 'type', text: '你好', x: 640, y: 400 });
+  assert.deepEqual(h.by('hands').filter(([op]) => op === 'rtype').map(([, args]) => args.text), ['你好', '你好'], 'insist, or a point on the picture, goes through');
+  h.calls.length = 0;
+  const page = { ...harness, title: '插件工坊 — DeepSeek Harness' };
+  const other = helpers([page]);
+  const web = createScreen({ hands: other.hands, eyes: other.eyes, settleMs: 0, lingerMs: 20 });
+  await assert.rejects(web.act({ action: 'type', text: '你好' }), /前台窗口是 DeepSeek Harness 自己的窗口（插件工坊 — DeepSeek Harness）/);
 });
 
 test('opening a program brings its window to the front, and one that is not running is started by the ordinary helper', async () => {
